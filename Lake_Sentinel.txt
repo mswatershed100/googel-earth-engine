@@ -1,0 +1,216 @@
+/*****************************************************************
+ * Monthly lake area monitoring with Sentinel-2 (Level-2A, surface reflectance)
+ * Input (Import): table -> lake boundary / polygon
+ *****************************************************************/
+
+// ===================== Parameters =====================
+// S2 SR (L2A) in GEE starts 2017-03-28 (in some regions it stays incomplete
+// until late 2018; incomplete months are flagged by valid_frac).
+var START          = '2017-04-01';
+var N_MONTHS       = 93;        // 2017-04 through 2024-12
+var YEARS          = ee.List.sequence(2017, 2024);
+
+var INDEX          = 'MNDWI';   // 'NDWI' or 'MNDWI' (MNDWI is better for turbid/flood water)
+var THR_DEFAULT    = {'NDWI': 0.1, 'MNDWI': 0.0};
+var THR            = THR_DEFAULT[INDEX];
+var THR_LIST       = [-0.2, -0.1, 0, 0.1, 0.2, 0.3];   // sensitivity analysis
+
+var CLOUD_PCT_MAX  = 60;        // first-stage filter; relaxed because we have a pixel-level mask (previously 10)
+var MIN_VALID_FRAC = 0.8;       // minimum fraction of valid pixels over the lake per month
+var FILL_GAPS      = true;      // month with no image -> use a ±1 month window (flagged)
+
+var roi = table.geometry();
+Map.centerObject(table, 11);
+Map.addLayer(table, {color: 'yellow'}, 'Lake ROI', false);
+
+// ===================== 1) Sentinel-2 L2A (atmospherically corrected) =====================
+var s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')   // instead of COPERNICUS/S2 (L1C)
+  .filterBounds(table)
+  .filterDate(START, '2025-01-01')
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', CLOUD_PCT_MAX));
+print('Number of S2 L2A scenes:', s2.size());
+
+// ===================== 2) Pixel-level cloud mask with SCL + indices =====================
+// SCL: 0 no data, 1 saturated, 3 cloud shadow, 8/9 cloud (medium/high), 10 thin cirrus
+// (class 6 = water and class 2 = dark pixels are kept)
+function toIndices(img) {
+  var scl = img.select('SCL');
+  var bad = scl.eq(0).or(scl.eq(1)).or(scl.eq(3))
+    .or(scl.eq(8)).or(scl.eq(9)).or(scl.eq(10));
+
+  var sr = img.select(['B3', 'B8', 'B11']).multiply(0.0001);  // reflectance scale factor
+  var ndwi  = sr.normalizedDifference(['B3', 'B8']).rename('NDWI');   // Green, NIR
+  var mndwi = sr.normalizedDifference(['B3', 'B11']).rename('MNDWI'); // Green, SWIR1
+
+  return ndwi.addBands(mndwi)
+    .updateMask(bad.not())
+    .clip(table)
+    .copyProperties(img, ['system:time_start']);
+}
+var idxCol = s2.map(toIndices);
+
+// ===================== 3) Monthly composite with no empty months =====================
+function monthlyComposite(i) {
+  i = ee.Number(i);
+  var s = ee.Date(START).advance(i, 'month');
+  var e = s.advance(1, 'month');
+
+  var sub  = idxCol.filterDate(s, e);
+  var n    = sub.size();
+  var wide = idxCol.filterDate(s.advance(-1, 'month'), e.advance(1, 'month'));
+  var useWide = ee.Number(FILL_GAPS ? 1 : 0).and(n.eq(0));
+
+  var empty = ee.Image.constant([0, 0]).rename(['NDWI', 'MNDWI']).selfMask();
+  var src = ee.ImageCollection(ee.Algorithms.If(useWide, wide, sub));
+  var comp = ee.Image(ee.Algorithms.If(src.size().gt(0), src.median(), empty))
+    .select(['NDWI', 'MNDWI']).toFloat().clip(table);
+
+  return comp
+    .set('system:time_start', s.millis())
+    .set('system:index', s.format('YYYY_MM'))
+    .set('n_images', n)
+    .set('gap_filled', useWide);
+}
+var idx_Monthly = ee.ImageCollection(
+  ee.List.sequence(0, N_MONTHS - 1).map(monthlyComposite));
+
+var index_Monthly = idx_Monthly.map(function (img) {
+  return img.select(INDEX).rename(INDEX)
+    .copyProperties(img, ['system:time_start', 'system:index', 'n_images', 'gap_filled']);
+});
+var water_Monthly = index_Monthly.map(function (img) {
+  return img.gt(THR).rename('water').toByte()   // 1 water, 0 non-water, masked = unknown
+    .copyProperties(img, ['system:time_start', 'system:index', 'n_images', 'gap_filled']);
+});
+
+// ===================== Monthly statistics =====================
+var monthlyStats = ee.FeatureCollection(index_Monthly.map(function (img) {
+  var areaImg = img.gt(THR).multiply(ee.Image.pixelArea()).rename('area');
+  var validImg = img.mask().unmask(0).rename('valid');
+  var a = areaImg.reduceRegion({reducer: ee.Reducer.sum(), geometry: roi,
+    scale: 10, maxPixels: 1e9, tileScale: 4});
+  var v = validImg.reduceRegion({reducer: ee.Reducer.mean(), geometry: roi,
+    scale: 10, maxPixels: 1e9, tileScale: 4});
+  return ee.Feature(null, {
+    'system:time_start': img.get('system:time_start'),
+    'date': ee.Date(img.get('system:time_start')).format('YYYY-MM'),
+    'n_images': img.get('n_images'),
+    'gap_filled': img.get('gap_filled'),
+    'valid_frac': ee.Number(v.get('valid', 0)),
+    'area_km2': ee.Number(a.get('area', 0)).divide(1e6)
+  });
+}));
+
+var goodMonths = monthlyStats.filter(ee.Filter.gte('valid_frac', MIN_VALID_FRAC));
+var badMonths  = monthlyStats.filter(ee.Filter.lt('valid_frac', MIN_VALID_FRAC));
+print('Valid months / total:', goodMonths.size(), N_MONTHS);
+print('Months still lacking valid data (check these):', badMonths.aggregate_array('date'));
+
+print(ui.Chart.feature.byFeature(goodMonths, 'system:time_start', 'area_km2')
+  .setChartType('LineChart')
+  .setOptions({
+    title: 'Lake water area (' + INDEX + ' > ' + THR + ', Sentinel-2 L2A, valid months)',
+    vAxis: {title: 'Water area (km²)'}, hAxis: {title: 'Date'},
+    lineWidth: 1, pointSize: 3, colors: ['blue'], legend: {position: 'none'}
+  }));
+
+print(ui.Chart.feature.byFeature(monthlyStats, 'system:time_start', 'valid_frac')
+  .setChartType('ColumnChart')
+  .setOptions({title: 'Valid (cloud-free) fraction over the lake per month',
+               vAxis: {viewWindow: {min: 0, max: 1}}, legend: {position: 'none'}}));
+
+print(ui.Chart.image.series(index_Monthly, table, ee.Reducer.mean(), 10, 'system:time_start')
+  .setOptions({title: 'Mean ' + INDEX + ' (unitless, -1 to 1)', legend: {position: 'none'}}));
+
+// ===================== 4) Threshold sensitivity analysis =====================
+function annualIndex(y, band) {
+  var s = ee.Date.fromYMD(y, 1, 1);
+  return idxCol.filterDate(s, s.advance(1, 'year')).median().select(band);
+}
+function areaKm2(img) {   // img: binary image
+  var d = img.multiply(ee.Image.pixelArea()).rename('area')
+    .reduceRegion({reducer: ee.Reducer.sum(), geometry: roi, scale: 10,
+                   maxPixels: 1e9, tileScale: 4});
+  return ee.Number(d.get('area', 0)).divide(1e6);
+}
+
+var sensitivity = ee.FeatureCollection(YEARS.map(function (y) {
+  y = ee.Number(y);
+  var comp = annualIndex(y, INDEX);
+  return ee.FeatureCollection(ee.List(THR_LIST).map(function (t) {
+    t = ee.Number(t);
+    return ee.Feature(null, {'year': y, 'threshold': t, 'area_km2': areaKm2(comp.gt(t))});
+  }));
+})).flatten();
+
+print(ui.Chart.feature.groups(sensitivity, 'year', 'area_km2', 'threshold')
+  .setChartType('LineChart')
+  .setOptions({title: 'Threshold sensitivity (' + INDEX + '): annual area per threshold',
+               vAxis: {title: 'Water area (km²)'}, hAxis: {title: 'Year'},
+               lineWidth: 1, pointSize: 3}));
+
+// ===================== NDWI vs MNDWI comparison =====================
+var comparison = ee.FeatureCollection(YEARS.map(function (y) {
+  y = ee.Number(y);
+  var a1 = areaKm2(annualIndex(y, 'NDWI').gt(THR_DEFAULT.NDWI));
+  var a2 = areaKm2(annualIndex(y, 'MNDWI').gt(THR_DEFAULT.MNDWI));
+  return ee.FeatureCollection([
+    ee.Feature(null, {'year': y, 'index': 'NDWI',  'area_km2': a1}),
+    ee.Feature(null, {'year': y, 'index': 'MNDWI', 'area_km2': a2})
+  ]);
+})).flatten();
+
+print(ui.Chart.feature.groups(comparison, 'year', 'area_km2', 'index')
+  .setChartType('LineChart')
+  .setOptions({title: 'NDWI (>' + THR_DEFAULT.NDWI + ') vs MNDWI (>' + THR_DEFAULT.MNDWI + ')',
+               vAxis: {title: 'Water area (km²)'}, hAxis: {title: 'Year'},
+               lineWidth: 1, pointSize: 3}));
+
+// ===================== 5) Lake boundary (annual) as SHP =====================
+var boundaries = ee.FeatureCollection(YEARS.map(function (y) {
+  y = ee.Number(y);
+  var w = annualIndex(y, INDEX).gt(THR).selfMask().rename('water');
+  var vec = w.reduceToVectors({geometry: roi, scale: 10, geometryType: 'polygon',
+    eightConnected: true, maxPixels: 1e9, tileScale: 4});
+  return vec.map(function (f) {
+    return f.set({'year': y, 'area_km2': f.geometry().area(1).divide(1e6)});
+  });
+})).flatten();
+
+Map.addLayer(annualIndex(2024, INDEX).gt(THR).selfMask(), {palette: ['0000FF']}, 'Water 2024', false);
+Map.addLayer(boundaries.filter(ee.Filter.eq('year', 2024))
+  .style({color: 'red', fillColor: '00000000', width: 2}), {}, 'Lake boundary 2024');
+
+Export.table.toDrive({
+  collection: boundaries,
+  description: 'Lake_Boundary_Sentinel2_Annual',
+  folder: 'gee',
+  fileFormat: 'SHP'
+});
+
+// ===================== Exports =====================
+Export.image.toDrive({
+  image: index_Monthly.toBands(),
+  description: INDEX + '_Sentinel2_Monthly',
+  folder: 'gee', scale: 10, region: table, crs: 'EPSG:4326', maxPixels: 1e9
+});
+
+Export.image.toDrive({
+  image: water_Monthly.toBands(),
+  description: 'WaterMask_Sentinel2_Monthly',
+  folder: 'gee', scale: 10, region: table, crs: 'EPSG:4326', maxPixels: 1e9
+});
+
+Export.table.toDrive({
+  collection: monthlyStats,
+  description: 'WaterArea_Sentinel2_Monthly_Table',
+  folder: 'gee', fileFormat: 'CSV',
+  selectors: ['date', 'n_images', 'gap_filled', 'valid_frac', 'area_km2']
+});
+
+Export.table.toDrive({
+  collection: sensitivity,
+  description: 'Threshold_Sensitivity_Sentinel2',
+  folder: 'gee', fileFormat: 'CSV',
+  selectors: ['year', 'threshold', 'area_km2']
+});
