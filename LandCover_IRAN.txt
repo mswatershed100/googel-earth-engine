@@ -1,0 +1,24 @@
+Map.centerObject(table);
+Map.addLayer(table);
+
+
+var dataset = ee.Image("KNTU/LiDARLab/IranLandCover/V1")
+.clip(table);
+
+var visualization = {
+  bands: ['classification']
+};
+
+
+
+Map.addLayer(dataset, visualization, "Classification");
+Export.image.toDrive({
+  image:dataset,
+  description:'landcover_2017',
+ folder: 'GEE', 
+scale :10,
+region: table,
+maxPixels: 1e9,
+ crs: 'EPSG:4326'
+});
+ 
