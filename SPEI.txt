@@ -1,0 +1,86 @@
+var SPEI = ee.ImageCollection("CSIC/SPEI/2_11");
+Map.centerObject(table);
+Map.addLayer(table);
+
+// ---------------- Stations ----------------
+var Station_01 = ee.Geometry.Point([51.65, 29.00]);
+var Station_02 = ee.Geometry.Point([51.78, 28.52]);
+var Station_03 = ee.Geometry.Point([51.70, 28.83]);
+
+var stationFeatures = ee.FeatureCollection([
+  ee.Feature(Station_01, {label: 'Station_01'}),
+  ee.Feature(Station_02, {label: 'Station_02'}),
+  ee.Feature(Station_03, {label: 'Station_03'})
+]);
+Map.addLayer(stationFeatures, {color: 'red'}, 'Ground Stations');
+
+// ---------------- SPEI 1-48 month (SPEIbase v2.11) ----------------
+var bands = ['SPEI_01_month','SPEI_03_month','SPEI_06_month','SPEI_09_month',
+             'SPEI_12_month','SPEI_24_month','SPEI_48_month'];
+
+var dateFilter = ee.Filter.date('2001-01-01', '2021-12-31');
+
+var SPEI_01_48Month = SPEI
+  .filter(dateFilter)
+  .filterBounds(table)
+  .select(bands);
+
+print(SPEI_01_48Month, 'SPEI_01_48 Month (v2.11)');
+
+// ---------------- Table (study area mean per date) ----------------
+var tableStats = SPEI_01_48Month.map(function(img) {
+  var stats = img.reduceRegion({
+    reducer: ee.Reducer.mean(),
+    geometry: table.geometry(),
+    scale: 55660,
+    maxPixels: 1e9
+  });
+  return ee.Feature(null, stats)
+    .set('date', img.date().format('YYYY-MM-dd'));
+});
+
+Export.table.toDrive({
+  collection: tableStats,
+  description: 'SPEI_2_11_01_48Month_Table_Mean',
+  folder: 'gee',
+  fileNamePrefix: 'SPEI_2_11_01_48Month_Table_Mean',
+  fileFormat: 'CSV',
+  selectors: ['date'].concat(bands)
+});
+
+// ---------------- Stations (value at each station per date) ----------------
+var SPEI_raw = SPEI.filter(dateFilter).select(bands);
+
+var stationStats = SPEI_raw.map(function(img) {
+  var d = img.date().format('YYYY-MM-dd');
+  return img.reduceRegions({
+    collection: stationFeatures,
+    reducer: ee.Reducer.first(),
+    scale: 55660
+  }).map(function(f) {
+    return f.set('date', d);
+  });
+}).flatten();
+
+Export.table.toDrive({
+  collection: stationStats,
+  description: 'SPEI_2_11_01_48Month_Stations',
+  folder: 'gee',
+  fileNamePrefix: 'SPEI_2_11_01_48Month_Stations',
+  fileFormat: 'CSV',
+  selectors: ['label', 'date'].concat(bands)
+});
+
+// ---------------- Raster stacks (one band per date) ----------------
+bands.forEach(function(b) {
+  var stack = SPEI_01_48Month.select(b).toBands();
+  Export.image.toDrive({
+    image: stack,
+    description: 'SPEI_2_11_' + b + '_Stack_AllDates',
+    folder: 'gee',
+    scale: 55660,
+    region: table,
+    maxPixels: 1e9,
+    crs: 'EPSG:4326'
+  });
+});
