@@ -1,0 +1,118 @@
+Map.centerObject(table);
+Map.addLayer(table);
+
+/// DEM
+var dem = ee.Image("NASA/ASTER_GED/AG100_003").select('elevation').clip(table);
+
+// Slope in degrees and percent
+var slopeDegrees = ee.Terrain.slope(dem);
+var slopePercent = slopeDegrees.divide(180).multiply(Math.PI).tan().multiply(100);
+
+// Slope classified
+var slopeClassified = slopePercent.expression(
+    "(b('slope') <= 3) ? 1" +
+    ": (b('slope') <= 12) ? 2" +
+    ": (b('slope') <= 20) ? 3" +
+    ": (b('slope') <= 35) ? 4" +
+    ": 5",
+    {'slope': slopePercent}
+);
+
+// Aspect
+var aspect = ee.Terrain.aspect(dem);
+
+// Add layers to map for visualization
+//Map.addLayer(dem, {min: 0, max: 3000, palette: ['blue', 'green', 'yellow', 'red']}, 'DEM');
+//Map.addLayer(slopePercent, {min: 0, max: 50, palette: ['white', 'yellow', 'red']}, 'Slope Percent');
+//Map.addLayer(slopeClassified, {min: 1, max: 5, palette: ['green', 'yellow', 'orange', 'red', 'darkred']}, 'Slope Classified');
+//Map.addLayer(aspect, {min: 0, max: 360, palette: ['blue', 'green', 'yellow', 'red']}, 'Aspect');
+
+// Export DEM
+Export.image.toDrive({
+  image: dem,
+  description: 'DEM_ASTER',
+  folder: 'gee',
+  scale: 100,
+  region: table,
+   crs: 'EPSG:4326', 
+  maxPixels: 1e9
+});
+
+// Export Slope Percent
+Export.image.toDrive({
+  image: slopePercent,
+  description: 'Slope_Percent_ASTER',
+  folder: 'gee',
+  scale: 100,
+  region: table,
+   crs: 'EPSG:4326', 
+  maxPixels: 1e9
+});
+
+// Export Slope Classified
+Export.image.toDrive({
+  image: slopeClassified,
+  description: 'Slope_Cls_ASTER',
+  folder: 'gee',
+  scale: 100,
+  region: table,
+   crs: 'EPSG:4326', 
+  maxPixels: 1e9
+});
+
+// Export Aspect
+Export.image.toDrive({
+  image: aspect,
+  description: 'Aspect_ASTER',
+  folder: 'gee',
+  scale: 100,
+  region: table,
+   crs: 'EPSG:4326', 
+  maxPixels: 1e9
+});
+
+// Export Polygon table as Shapefile
+Export.table.toDrive({
+  collection: table,
+  description: 'Boundry',
+  folder: 'gee',
+  
+  fileFormat: 'SHP'
+});
+
+// Alternative: Export all terrain data as a single multi-band image
+// Convert all bands to the same data type (Float32 for consistency)
+var terrainStack = ee.Image.cat([
+  dem.toFloat().rename('elevation'),
+  slopePercent.toFloat().rename('slope_percent'),
+  slopeClassified.toFloat().rename('slope_class'),
+  aspect.toFloat().rename('aspect')
+]);
+
+Export.image.toDrive({
+  image: terrainStack,
+  description: 'Terrain_Stack_ASTER',
+  folder: 'gee',
+  scale: 100,
+  region: table,
+   crs: 'EPSG:4326', 
+  maxPixels: 1e9
+});
+
+// Alternative option: Convert all to Int16 (if you prefer integer format)
+var terrainStackInt = ee.Image.cat([
+  dem.rename('elevation'),
+  slopePercent.toInt16().rename('slope_percent'),
+  slopeClassified.toInt16().rename('slope_class'),
+  aspect.toInt16().rename('aspect')
+]);
+
+Export.image.toDrive({
+  image: terrainStackInt,
+  description: 'Terrain_Stack_Int_ASTER',
+  folder: 'gee',
+  scale: 100,
+  region: table,
+   crs: 'EPSG:4326', 
+  maxPixels: 1e9
+});
