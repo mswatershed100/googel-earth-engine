@@ -1,0 +1,227 @@
+/*****************************************************************
+ * Monthly lake area monitoring with Landsat 8 + 9 (Collection 2, Level 2)
+ * Period: January 2013 to December 2024  (144 months = 12 years)
+ * Input (Import): table  -> lake extent / polygon
+ *****************************************************************/
+
+// ===================== Parameters =====================
+var START          = '2013-01-01';
+var N_MONTHS       = 144;      // 12 years (previously 264 = 22 years)
+var YEARS          = ee.List.sequence(2013, 2024);
+var NDWI_THR       = 0.1;      // main water/land threshold
+var THR_LIST       = [-0.1, 0, 0.05, 0.1, 0.15, 0.2, 0.3]; // for sensitivity analysis
+var CLOUD_COVER_MAX = 10;      // first-stage filter (whole scene)
+var MIN_VALID_FRAC = 0.8;      // minimum fraction of valid pixels over the lake per month
+
+var roi = table.geometry();
+Map.centerObject(table, 11);
+
+// ===================== 1) Merge Landsat 8 and 9 =====================
+// Bands are selected and renamed so both missions are harmonized.
+var BANDS_IN  = ['SR_B3', 'SR_B5', 'QA_PIXEL', 'QA_RADSAT'];
+var BANDS_OUT = ['GREEN', 'NIR',   'QA_PIXEL', 'QA_RADSAT'];
+
+function loadLandsat(id) {
+  return ee.ImageCollection(id)
+    .filterBounds(table)                       // instead of filtering by WRS_PATH/ROW
+    .filterDate(START, '2025-01-01')           // end of range is exclusive
+    .filter(ee.Filter.lt('CLOUD_COVER', CLOUD_COVER_MAX)) // first-stage filter
+    .select(BANDS_IN, BANDS_OUT);
+}
+
+var l8 = loadLandsat('LANDSAT/LC08/C02/T1_L2');
+var l9 = loadLandsat('LANDSAT/LC09/C02/T1_L2');
+var landsat = l8.merge(l9).sort('system:time_start');
+print('Number of Landsat 8+9 scenes:', landsat.size());
+
+// ===================== 2) Cloud/shadow mask + scaling + NDWI =====================
+// QA_PIXEL bits: 1 = dilated cloud, 2 = cirrus, 3 = cloud, 4 = cloud shadow
+function toNdwi(img) {
+  var qa = img.select('QA_PIXEL');
+  var clear = qa.bitwiseAnd(1 << 1).eq(0)
+    .and(qa.bitwiseAnd(1 << 2).eq(0))
+    .and(qa.bitwiseAnd(1 << 3).eq(0))
+    .and(qa.bitwiseAnd(1 << 4).eq(0))
+    .and(img.select('QA_RADSAT').eq(0));       // remove saturated pixels
+
+  // Official Collection 2 Level 2 scale factors (true surface reflectance, 0..1)
+  var sr = img.select(['GREEN', 'NIR']).multiply(0.0000275).add(-0.2);
+
+  // McFeeters NDWI = (Green - NIR) / (Green + NIR)
+  var ndwi = sr.normalizedDifference(['GREEN', 'NIR']).rename('NDWI')
+    .updateMask(clear)                          // cloud/shadow pixels over the lake are removed
+    .clip(table);
+
+  return ndwi.copyProperties(img, ['system:time_start']);
+}
+var ndwiCol = landsat.map(toNdwi);
+
+// ===================== 3) Monthly composite =====================
+// Median is used (more robust than mean against residual cloud/shadow).
+// Months with no imagery get a fully masked image so that toBands() and charts don't break.
+function monthlyNdwi(i) {
+  i = ee.Number(i);
+  var s = ee.Date(START).advance(i, 'month');
+  var e = s.advance(1, 'month');
+  var sub = ndwiCol.filterDate(s, e);
+  var n = sub.size();
+  var comp = ee.Image(ee.Algorithms.If(
+    n.gt(0),
+    sub.median(),
+    ee.Image.constant(0).rename('NDWI').selfMask()
+  )).select('NDWI').toFloat().clip(table);
+
+  return comp
+    .set('system:time_start', s.millis())
+    .set('system:index', s.format('YYYY_MM'))   // band names in the toBands output
+    .set('n_images', n);
+}
+var ndwi_Monthly = ee.ImageCollection(
+  ee.List.sequence(0, N_MONTHS - 1).map(monthlyNdwi));
+
+// Binary water mask (1 = water, 0 = non-water, masked = unknown due to cloud/no imagery)
+function toWater(thr) {
+  return function (img) {
+    return img.gt(thr).rename('water').toByte()
+      .copyProperties(img, ['system:time_start', 'system:index', 'n_images']);
+  };
+}
+var water_Monthly = ndwi_Monthly.map(toWater(NDWI_THR));
+
+// ===================== Monthly stats: area + valid-pixel fraction =====================
+var monthlyStats = ee.FeatureCollection(ndwi_Monthly.map(function (img) {
+  var water = img.gt(NDWI_THR);
+  var areaImg = water.multiply(ee.Image.pixelArea()).rename('area');
+  var validImg = img.mask().unmask(0).rename('valid');
+
+  var a = areaImg.reduceRegion({
+    reducer: ee.Reducer.sum(), geometry: roi, scale: 30,
+    maxPixels: 1e9, tileScale: 4});
+  var v = validImg.reduceRegion({
+    reducer: ee.Reducer.mean(), geometry: roi, scale: 30,
+    maxPixels: 1e9, tileScale: 4});
+
+  return ee.Feature(null, {
+    'system:time_start': img.get('system:time_start'),
+    'date': ee.Date(img.get('system:time_start')).format('YYYY-MM'),
+    'n_images': img.get('n_images'),
+    'valid_frac': ee.Number(v.get('valid', 0)),
+    'area_km2': ee.Number(a.get('area', 0)).divide(1e6)
+  });
+}));
+
+// Only months with sufficient valid coverage appear in the chart (area of cloudy months is underestimated)
+var goodMonths = monthlyStats.filter(ee.Filter.gte('valid_frac', MIN_VALID_FRAC));
+print('Months kept / total:', goodMonths.size(), N_MONTHS);
+
+print(ui.Chart.feature.byFeature(goodMonths, 'system:time_start', 'area_km2')
+  .setChartType('LineChart')
+  .setOptions({
+    title: 'Lake water area (NDWI > ' + NDWI_THR + ', valid months only)',
+    vAxis: {title: 'Water area (km²)'},
+    hAxis: {title: 'Date'},
+    lineWidth: 1, pointSize: 3, colors: ['blue'], legend: {position: 'none'}
+  }));
+
+print(ui.Chart.feature.byFeature(monthlyStats, 'system:time_start', 'valid_frac')
+  .setChartType('ColumnChart')
+  .setOptions({title: 'Valid (cloud-free) fraction over the lake per month',
+               vAxis: {viewWindow: {min: 0, max: 1}}, legend: {position: 'none'}}));
+
+print(ui.Chart.image.series(ndwi_Monthly, table, ee.Reducer.mean(), 30, 'system:time_start')
+  .setOptions({title: 'Mean NDWI (unitless, -1 to 1)', legend: {position: 'none'}}));
+
+// ===================== 4) Threshold sensitivity analysis =====================
+// Annual area for different thresholds. If the curves shift strongly with the
+// threshold, it should be validated against reference data (e.g. Sentinel-2 imagery / manual digitizing).
+function annualNdwi(y) {
+  var s = ee.Date.fromYMD(y, 1, 1);
+  return ndwiCol.filterDate(s, s.advance(1, 'year')).median().select('NDWI');
+}
+
+var sensitivity = ee.FeatureCollection(YEARS.map(function (y) {
+  y = ee.Number(y);
+  var comp = annualNdwi(y);
+  return ee.FeatureCollection(ee.List(THR_LIST).map(function (t) {
+    t = ee.Number(t);
+    var d = comp.gt(t).multiply(ee.Image.pixelArea()).rename('area')
+      .reduceRegion({reducer: ee.Reducer.sum(), geometry: roi, scale: 30,
+                     maxPixels: 1e9, tileScale: 4});
+    return ee.Feature(null, {
+      'year': y,
+      'threshold': t,
+      'area_km2': ee.Number(d.get('area', 0)).divide(1e6)
+    });
+  }));
+})).flatten();
+
+print(ui.Chart.feature.groups(sensitivity, 'year', 'area_km2', 'threshold')
+  .setChartType('LineChart')
+  .setOptions({title: 'Threshold sensitivity: annual water area per NDWI threshold',
+               vAxis: {title: 'Water area (km²)'}, hAxis: {title: 'Year'},
+               lineWidth: 1, pointSize: 3}));
+
+// ===================== 5) Lake boundary (annual) as vector =====================
+var boundaries = ee.FeatureCollection(YEARS.map(function (y) {
+  y = ee.Number(y);
+  var w = annualNdwi(y).gt(NDWI_THR).selfMask().rename('water');
+  var vec = w.reduceToVectors({
+    geometry: roi, scale: 30, geometryType: 'polygon',
+    eightConnected: true, maxPixels: 1e9, tileScale: 4});
+  return vec.map(function (f) {
+    return f.set({
+      'year': y,
+      'area_km2': f.geometry().area(1).divide(1e6)
+    });
+  });
+})).flatten();
+
+// Display on map: 2024 water mask and its boundary
+// The outline is drawn as a raster (water pixels whose neighbourhood contains non-water).
+// Do NOT filter `boundaries` for display: that re-runs reduceToVectors for all 12 years
+// on every map tile, causing "Too many concurrent aggregations".
+var water2024 = annualNdwi(2024).gt(NDWI_THR).selfMask();
+var w0 = water2024.unmask(0);
+var outline2024 = w0.and(w0.focalMin(1, 'square', 'pixels').not()).selfMask();
+Map.addLayer(water2024, {palette: ['0000FF']}, 'Water 2024', false);
+Map.addLayer(outline2024, {palette: ['FF0000']}, 'Lake boundary 2024');
+
+// Shapefile export (field names max 10 characters)
+Export.table.toDrive({
+  collection: boundaries,
+  description: 'Lake_Boundary_Annual_NDWI',
+  folder: 'gee',
+  fileFormat: 'SHP'
+});
+
+// ===================== Raster and table exports =====================
+Export.image.toDrive({
+  image: ndwi_Monthly.toBands(),
+  description: 'NDWI_Landsat_Monthly',
+  folder: 'gee', scale: 30, region: table, crs: 'EPSG:4326', maxPixels: 1e9
+});
+
+// Monthly water mask (1 = water, 0 = non-water, NoData = cloud/no imagery)
+Export.image.toDrive({
+  image: water_Monthly.toBands(),
+  description: 'WaterMask_Landsat_Monthly',
+  folder: 'gee', scale: 30, region: table, crs: 'EPSG:4326', maxPixels: 1e9
+});
+
+// Monthly table: area + valid_frac + number of images
+Export.table.toDrive({
+  collection: monthlyStats,
+  description: 'WaterArea_Monthly_Table',
+  folder: 'gee',
+  fileFormat: 'CSV',
+  selectors: ['date', 'n_images', 'valid_frac', 'area_km2']
+});
+
+// Sensitivity analysis table
+Export.table.toDrive({
+  collection: sensitivity,
+  description: 'Threshold_Sensitivity',
+  folder: 'gee',
+  fileFormat: 'CSV',
+  selectors: ['year', 'threshold', 'area_km2']
+});
