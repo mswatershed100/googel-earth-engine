@@ -1,0 +1,260 @@
+// =====================================================================
+// FLDAS monthly runoff -> basin discharge (m3/s) + evaluation vs gauge
+// =====================================================================
+// FLDAS NOAH01 C GL M V001: Qs_tavg and Qsb_tavg are in kg m-2 s-1
+// (time-averaged FLUX RATE; one value per month = monthly MEAN rate).
+//   1 kg m-2 of water = 1 mm depth
+//   mm/day   = rate * 86400
+//   mm/month = rate * 86400 * daysInMonth
+//   Q (m3/s) = rate[kg/m2/s] * 1e-3[m/mm] * Area[m2]   (days cancel out)
+// =====================================================================
+
+// ======================= USER INPUTS =======================
+var basin = table;                       // basin polygon (imported asset), upstream of the station
+Map.centerObject(basin, 8);
+
+// Period (end date is EXCLUSIVE in filterDate). Gauge record: 2008-09 .. 2024-09
+var startDate = '2008-09-01';
+var endDate   = '2024-10-01';
+
+var outScale = 10000;                    // ~0.1 deg
+var crs      = 'EPSG:4326';
+
+// Hydrometric station
+var Station_01 = ee.Geometry.Point([51.78, 28.72]);
+var stationFeatures = ee.FeatureCollection([
+  ee.Feature(Station_01, {label: 'Station_01'})
+]);
+Map.addLayer(stationFeatures, {color: 'yellow'}, 'Hydrometric station');
+
+// Observed discharge (m3/s), monthly. Columns: Date ('YYYY_MM'), Discharge.
+// Upload Station_Gedar.csv via Assets > New > Table upload, then set the path.
+var obsFC = Station_Gedar;
+
+// Treat zero observations as missing? (false = zeros are real dry months)
+var EXCLUDE_ZEROS = false;
+
+// ======================= BASIN AREA (m2) ===================
+var basinArea_m2 = ee.Number(ee.Image.pixelArea().reduceRegion({
+  reducer: ee.Reducer.sum(),
+  geometry: basin.geometry(),
+  scale: 100,
+  crs: crs,
+  maxPixels: 1e10,
+  bestEffort: true
+}).get('area'));
+print('Basin area (m2)', basinArea_m2);
+print('Basin area (km2)', basinArea_m2.divide(1e6));
+
+// ======================= LOAD FLDAS ========================
+var fldas = ee.ImageCollection('NASA/FLDAS/NOAH01/C/GL/M/V001')
+  .filterDate(startDate, endDate)
+  .filterBounds(basin);
+print('FLDAS collection size', fldas.size());
+
+// ---- UNIT CONVERSION (kg m-2 s-1 -> mm/day, mm/month) ----
+var addRunoff = function(img) {
+  var t0 = ee.Date(img.get('system:time_start'));
+  var daysInMonth = t0.advance(1, 'month').difference(t0, 'day');
+
+  var rate = img.select('Qs_tavg').add(img.select('Qsb_tavg'))
+                .rename('runoff_rate_kgm2s');                         // kg m-2 s-1
+  var mmDay   = rate.multiply(86400).rename('runoff_mm_day');         // mm/day
+  var mmMonth = mmDay.multiply(daysInMonth).rename('runoff_mm_month');// mm/month
+
+  return rate.addBands(mmDay).addBands(mmMonth)
+    .copyProperties(img, ['system:time_start'])
+    .set('daysInMonth', daysInMonth);
+};
+var monthlyCol = fldas.map(addRunoff);
+
+// ---- Sanity check of pixel value ranges (first image) ----
+print('Pixel ranges, first month (basin)',
+  monthlyCol.first().reduceRegion({
+    reducer: ee.Reducer.minMax(), geometry: basin.geometry(),
+    scale: outScale, crs: crs, bestEffort: true, maxPixels: 1e9}));
+
+// ======================= BASIN MEAN & DISCHARGE (MONTHLY) ==
+var imgToFeatureMonthly = function(img) {
+  var stats = img.reduceRegion({
+    reducer: ee.Reducer.mean(),
+    geometry: basin.geometry(),
+    scale: outScale, crs: crs,
+    bestEffort: true, maxPixels: 1e9
+  });
+  var rate    = ee.Number(stats.get('runoff_rate_kgm2s'));
+  var mmDay   = ee.Number(stats.get('runoff_mm_day'));
+  var mmMonth = ee.Number(stats.get('runoff_mm_month'));
+
+  var discharge = rate.multiply(1e-3).multiply(basinArea_m2);   // m3/s
+
+  var d = ee.Date(img.get('system:time_start'));
+  return ee.Feature(null, {
+    'date': d.format('YYYY-MM'),
+    'key': d.format('YYYY_MM'),
+    'runoff_mm_day': mmDay,
+    'runoff_mm_month': mmMonth,
+    'discharge_m3s': discharge,
+    'discharge_m3h': discharge.multiply(3600),
+    'volume_m3_day': mmDay.multiply(1e-3).multiply(basinArea_m2),
+    'volume_m3_month': mmMonth.multiply(1e-3).multiply(basinArea_m2)
+  });
+};
+var monthlyTS = monthlyCol.map(imgToFeatureMonthly)
+  .filter(ee.Filter.notNull(['discharge_m3s']));
+print('Monthly runoff time series', monthlyTS.limit(10));
+
+// ======================= DAILY (disaggregated from monthly) =
+// Monthly mean rate is held constant within each month (no true daily information).
+var start = ee.Date(startDate), end = ee.Date(endDate);
+var nDays = end.difference(start, 'day');
+var dayList = ee.List.sequence(0, nDays.subtract(1)).map(function(i) {
+  return start.advance(i, 'day');
+});
+var dailyTS = ee.FeatureCollection(dayList.map(function(d) {
+  d = ee.Date(d);
+  var m0 = ee.Date.fromYMD(d.get('year'), d.get('month'), 1);
+  var f = monthlyTS.filter(ee.Filter.eq('date', m0.format('YYYY-MM'))).first();
+  return ee.Feature(null, {
+    'date': d.format('YYYY-MM-dd'),
+    'runoff_mm_day': ee.Algorithms.If(f, ee.Feature(f).get('runoff_mm_day'), null),
+    'discharge_m3s': ee.Algorithms.If(f, ee.Feature(f).get('discharge_m3s'), null),
+    'volume_m3_day': ee.Algorithms.If(f, ee.Feature(f).get('volume_m3_day'), null)
+  });
+})).filter(ee.Filter.notNull(['discharge_m3s']));
+
+// ======================= STATION PIXEL VALUES (check only) ==
+var stationTS = monthlyCol.map(function(img) {
+  var v = img.reduceRegion({
+    reducer: ee.Reducer.first(), geometry: Station_01,
+    scale: outScale, crs: crs});
+  var d = ee.Date(img.get('system:time_start'));
+  return ee.Feature(Station_01, {
+    'date': d.format('YYYY-MM'),
+    'runoff_mm_day_pixel': v.get('runoff_mm_day'),
+    'runoff_mm_month_pixel': v.get('runoff_mm_month'),
+    'discharge_m3s_if_pixel_over_basin': ee.Number(v.get('runoff_rate_kgm2s'))
+                                           .multiply(1e-3).multiply(basinArea_m2)
+  });
+}).filter(ee.Filter.notNull(['runoff_mm_month_pixel']));
+print('Station pixel time series', stationTS.limit(10));
+
+// ======================= PAIR WITH OBSERVATIONS =============
+// Keep only months with a valid gauge value. Months absent from the gauge file
+// (e.g. 2016_10) or with empty cells are excluded from the comparison.
+var obsClean = obsFC.filter(ee.Filter.notNull(['Date', 'Discharge']))
+                    .filter(ee.Filter.gte('Discharge', 0));
+if (EXCLUDE_ZEROS) {
+  obsClean = obsClean.filter(ee.Filter.gt('Discharge', 0));
+}
+
+var obsDict = ee.Dictionary.fromLists(
+  obsClean.aggregate_array('Date'),
+  obsClean.aggregate_array('Discharge'));
+
+var MISSING = -9999;   // numeric default; a null default makes Dictionary.get fail
+
+var paired = monthlyTS.map(function(f) {
+  var o = ee.Number(obsDict.get(f.get('key'), MISSING));
+  return ee.Feature(null, {
+    'date': f.get('date'),
+    'sim': f.get('discharge_m3s'),
+    'obs': o,
+    'valid': o.neq(MISSING)
+  });
+}).filter(ee.Filter.eq('valid', 1));
+
+print('Number of paired months', paired.size());
+print('Paired (sim/obs) sample', paired.limit(10));
+
+// ======================= STATISTICS =========================
+var simL = ee.List(paired.aggregate_array('sim'));
+var obsL = ee.List(paired.aggregate_array('obs'));
+var S = ee.Array(simL), O = ee.Array(obsL);
+var n = simL.size();
+
+var meanS = ee.Number(simL.reduce(ee.Reducer.mean()));
+var meanO = ee.Number(obsL.reduce(ee.Reducer.mean()));
+var sdS = ee.Number(simL.reduce(ee.Reducer.sampleStdDev()));
+var sdO = ee.Number(obsL.reduce(ee.Reducer.sampleStdDev()));
+
+var diff  = S.subtract(O);
+var sumSq = ee.Number(diff.pow(2).reduce(ee.Reducer.sum(), [0]).get([0]));
+var rmse  = sumSq.divide(n).sqrt();
+var mae   = ee.Number(diff.abs().reduce(ee.Reducer.mean(), [0]).get([0]));
+var sumDiff = ee.Number(diff.reduce(ee.Reducer.sum(), [0]).get([0]));
+var sumO    = ee.Number(O.reduce(ee.Reducer.sum(), [0]).get([0]));
+var bias  = sumDiff.divide(n);
+var pbias = sumDiff.multiply(100).divide(sumO);
+var denom = ee.Number(O.subtract(meanO).pow(2).reduce(ee.Reducer.sum(), [0]).get([0]));
+var nse   = ee.Number(1).subtract(sumSq.divide(denom));
+
+var r = ee.Number(paired.reduceColumns(
+  ee.Reducer.pearsonsCorrelation(), ['sim', 'obs']).get('correlation'));
+var alpha = sdS.divide(sdO);
+var beta  = meanS.divide(meanO);
+var kge = ee.Number(1).subtract(
+  r.subtract(1).pow(2).add(alpha.subtract(1).pow(2)).add(beta.subtract(1).pow(2)).sqrt());
+
+var stats = ee.Dictionary({
+  'N': n, 'Mean_obs_m3s': meanO, 'Mean_sim_m3s': meanS,
+  'R': r, 'R2': r.pow(2), 'RMSE_m3s': rmse, 'MAE_m3s': mae,
+  'Bias_m3s': bias, 'PBIAS_pct': pbias, 'NSE': nse, 'KGE': kge,
+  'KGE_alpha_sd_ratio': alpha, 'KGE_beta_mean_ratio': beta
+});
+print('=== Evaluation statistics: FLDAS vs gauge (monthly, m3/s) ===', stats);
+
+// ======================= CHARTS =============================
+print(ui.Chart.feature.byFeature(paired, 'date', ['obs', 'sim'])
+  .setChartType('LineChart')
+  .setOptions({
+    title: 'Observed vs FLDAS monthly discharge (m³/s)',
+    vAxis: {title: 'Discharge (m³/s)'}, hAxis: {title: 'Month'},
+    lineWidth: 2, pointSize: 2,
+    series: {0: {color: 'black', labelInLegend: 'Observed'},
+             1: {color: 'd62728', labelInLegend: 'FLDAS'}}
+  }));
+
+print(ui.Chart.feature.byFeature(paired, 'obs', ['sim'])
+  .setChartType('ScatterChart')
+  .setOptions({
+    title: 'Scatter: FLDAS vs observed (m³/s)',
+    hAxis: {title: 'Observed (m³/s)'}, vAxis: {title: 'FLDAS (m³/s)'},
+    pointSize: 4, legend: {position: 'none'},
+    trendlines: {0: {showR2: true, visibleInLegend: true}}
+  }));
+
+print(ui.Chart.feature.byFeature(monthlyTS, 'date', 'runoff_mm_month')
+  .setOptions({title: 'Monthly basin runoff - FLDAS (mm/month)',
+    vAxis: {title: 'mm/month'}, lineWidth: 2, pointSize: 2,
+    series: {0: {color: 'd62728'}}}));
+
+print(ui.Chart.feature.byFeature(monthlyTS, 'date', 'discharge_m3s')
+  .setOptions({title: 'Monthly basin discharge - FLDAS (m³/s)',
+    vAxis: {title: 'm³/s'}, lineWidth: 2, pointSize: 2,
+    series: {0: {color: 'ff7f0e'}}}));
+
+// ======================= EXPORTS ============================
+Export.table.toDrive({collection: dailyTS, description: 'FLDAS_daily_runoff',
+  folder: 'gee', fileFormat: 'CSV'});
+Export.table.toDrive({collection: monthlyTS, description: 'FLDAS_monthly_runoff',
+  folder: 'gee', fileFormat: 'CSV'});
+Export.table.toDrive({collection: paired, description: 'FLDAS_vs_Station_paired',
+  folder: 'gee', fileFormat: 'CSV'});
+Export.table.toDrive({collection: ee.FeatureCollection([ee.Feature(null, stats)]),
+  description: 'FLDAS_vs_Station_stats', folder: 'gee', fileFormat: 'CSV'});
+Export.table.toDrive({collection: stationTS, description: 'FLDAS_station_pixel',
+  folder: 'gee', fileFormat: 'CSV'});
+Export.image.toDrive({
+  image: monthlyCol.select('runoff_mm_month').toBands().clip(basin),
+  description: 'FLDAS_monthly_runoff_mm_stack', folder: 'gee',
+  scale: outScale, region: basin, crs: crs, maxPixels: 1e9, fileFormat: 'GeoTIFF'});
+
+// ======================= VISUALIZATION ======================
+Map.addLayer(monthlyCol.select('runoff_mm_day').first().clip(basin),
+  {min: 0, max: 5, palette: ['white', 'lightblue', 'blue', 'darkblue']},
+  'Runoff (mm/day) - first month');
+Map.addLayer(monthlyCol.select('runoff_mm_month').first().clip(basin),
+  {min: 0, max: 150, palette: ['white', 'cyan', 'blue', 'darkblue', 'navy']},
+  'Runoff (mm/month) - first month');
+Map.addLayer(basin, {color: 'red'}, 'Basin boundary', true, 0.5);
