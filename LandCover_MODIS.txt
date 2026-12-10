@@ -1,0 +1,240 @@
+
+// Define area of interest (AOI)
+var aoi = table
+var visParams = {color: 'red'};
+Map.centerObject(aoi)
+Map.addLayer(table, visParams, 'Boundry', false);
+
+// clip
+function clip(image){
+  return image.clip(aoi);
+}
+
+
+
+
+
+
+
+// Load MODIS Land Cover data
+// Note: MCD12Q1 data is available from 2001-2025
+var dataset = ee.ImageCollection('MODIS/061/MCD12Q1')
+    .filterBounds(aoi)
+    .filter(ee.Filter.calendarRange(2001, 2022, 'year'));
+    
+print(dataset,'dataset');
+
+Map.addLayer(dataset.map(clip),imageVisParam, 'Dataset', false);
+
+
+// Select Land Cover Type 1 band ("LC_Type1")
+var lc = dataset.select('LC_Type1').map(clip);
+
+print(lc,'LC');
+
+
+// Land Cover class to chart (e.g., 1 = Evergreen Needleleaf Forests, 12 = Croplands)
+//var classValue = 1; // Evergreen Needleleaf Forests: dominated by evergreen conifer trees (canopy >2m). Tree cover >60%.
+//var classValue = 2 //Evergreen Broadleaf Forests: dominated by evergreen broadleaf and palmate trees (canopy >2m). Tree cov
+//var classValue = 3 //Deciduous Needleleaf Forests: dominated by deciduous needleleaf (larch) trees (canopy >2m). Tree cover >60%.
+//var classValue = 4 //Deciduous Broadleaf Forests: dominated by deciduous broadleaf trees (canopy >2m). Tree cover >60%./var classValue = 5 //Mixed Forests: dominated by neither deciduous nor evergreen (40-60% of each) tree type (canopy >2m). Tree cover >60%.
+//var classValue = 5//Mixed Forests: dominated by neither deciduous nor evergreen (40-60% of each) tree type (canopy >2m). Tree cover >60%.
+//var classValue = 6//Closed Shrublands: dominated by woody perennials (1-2m height) >60% cover.
+//var classValue = 7 //Open Shrublands: dominated by woody perennials (1-2m height) 10-60% cover.
+//var classValue = 8 //Woody Savannas: tree cover 30-60% (canopy >2m).
+//var classValue = 9 //Savannas: tree cover 10-30% (canopy >2m).
+var classValue = 10 //Grasslands: dominated by herbaceous annuals (<2m).
+//var classValue = 11 //Permanent Wetlands: permanently inundated lands with 30-60% water cover and >10% vegetated cover.
+//var classValue = 12 // cropland.
+//var classValue = 13 // Urban and Built-up Lands: at least 30% impervious surface area including building materials, asphalt and vehicles.
+//var classValue = 14 // Cropland/Natural Vegetation Mosaics: mosaics of small-scale cultivation 40-60% with natural tree, shrub, or herbaceous vegetation.
+//var classValue = 15 // Permanent Snow and Ice: at least 60% of area is covered by snow and ice for at least 10 months of the year.
+//var classValue = 16 // (sand, rock, soil) areas with less than 10% vegetation.
+//var classValue = 17 // Water Bodies: at least 60% of area is covered by permanent water bodies.
+
+// Years to chart (corrected to match available data)
+var years = ee.List.sequence(2001, 2022);
+
+
+// Function to get fraction of AOI for selected class per year
+var getClassFraction = function(year) {
+  year = ee.Number(year);
+  var image = lc.filter(ee.Filter.calendarRange(year, year, 'year')).first();
+  
+  var totalPixels = image.reduceRegion({
+    reducer: ee.Reducer.count(),
+    geometry: aoi,
+    scale: 500,
+    maxPixels: 1e13
+  }).get('LC_Type1');
+  
+  var classPixels = image.eq(classValue).reduceRegion({
+    reducer: ee.Reducer.sum(),
+    geometry: aoi,
+    scale: 500,
+    maxPixels: 1e13
+  }).get('LC_Type1');
+  
+  return ee.Feature(null, {
+    'year': year,
+    'fraction': ee.Number(classPixels).divide(ee.Number(totalPixels)).multiply(100)
+  });
+};
+
+
+// Map over years to get chart data
+var chartFeatures = ee.FeatureCollection(years.map(getClassFraction));
+
+// Print (preview) chart data
+print('Chart data:', chartFeatures);
+
+
+
+
+
+
+
+//////////////1.Evergreen Needleleaf Forests///////////
+// Chart in Earth Engine UI
+var chart = ui.Chart.feature.byFeature({
+    features: chartFeatures,
+    xProperty: 'year',
+    yProperties: ['fraction']
+  })
+  .setOptions({
+    title: 'Land Cover Class ' + classValue + ' (% area) in AOI (2001-2022)',
+    hAxis: {title: 'Year'},
+    vAxis: {title: 'Percentage of Area'},
+    lineWidth: 2,
+    pointSize: 4
+  });
+print(chart,'Land Cover Class');
+
+
+
+// Export as CSV
+Export.table.toDrive({
+  collection: chartFeatures,
+  description: 'LandCover_Class_' + classValue + '_2001_2022',
+    folder: 'gee',
+  fileFormat: 'CSV'
+});
+
+
+
+
+
+
+// Export GeoTIFF for each year
+years.evaluate(function(yearList) {
+  yearList.forEach(function(year) {
+    var image = lc.filter(ee.Filter.calendarRange(year, year, 'year')).first();
+    
+    Export.image.toDrive({
+      image: image,
+      description: 'LandCover_' + year,
+      folder: 'gee',
+      fileNamePrefix: 'LC_' + year,
+      region: aoi,
+        crs: 'EPSG:4326',
+      scale: 500,
+      maxPixels: 1e13,
+      fileFormat: 'GeoTIFF'
+    });
+  });
+});
+
+/*
+// Or export a single multi-band GeoTIFF with all years
+var multiBandImage = ee.ImageCollection(years.map(function(year) {
+  var image = lc.filter(ee.Filter.calendarRange(year, year, 'year')).first();
+  return image.rename('LC_' + year);
+})).toBands();
+
+
+
+var multiBandImage = ee.Image(years.map(function(year) {
+  year = ee.Number(year);
+  var image = lc.filter(ee.Filter.calendarRange(year, year, 'year')).first();
+  return image.select([0], ['LC_' + year.format('%d')]);
+}).iterate(function(img, result) {
+  return ee.Image(result).addBands(ee.Image(img));
+}, ee.Image().select()));
+
+*/
+// Create a list to hold renamed images
+var renamedImages = years.map(function(year) {
+  year = ee.Number(year);
+  var image = lc.filter(ee.Filter.calendarRange(year, year, 'year')).first();
+  return image.select(['LC_Type1'], ['LC_' + year.format('%d')]);
+});
+
+// Convert to multi-band image
+var multiBandImage = ee.ImageCollection.fromImages(renamedImages).toBands()
+  .regexpRename('.*_(LC_\\d+)', '$1');
+  
+  
+  
+
+
+
+
+
+Export.image.toDrive({
+  image: multiBandImage,
+  description: 'LandCover_AllYears_2001_2022',
+  folder: 'gee',
+  fileNamePrefix: 'LC_AllYears',
+  region: aoi,
+   crs: 'EPSG:4326',
+  scale: 500,
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF'
+});
+
+
+/////////////////class value selected//////////////////
+// Export GeoTIFF for selected class (binary mask) for each year
+years.evaluate(function(yearList) {
+  yearList.forEach(function(year) {
+    var image = lc.filter(ee.Filter.calendarRange(year, year, 'year')).first();
+    var classMask = image.eq(classValue); // 1 where class matches, 0 elsewhere
+    
+    Export.image.toDrive({
+      image: classMask,
+      description: 'LandCover_Class' + classValue + '_' + year,
+       folder: 'MODIS_LandCover_Class' + classValue,
+      fileNamePrefix: 'LC_Class' + classValue + '_' + year,
+      region: aoi,
+      scale: 500,
+       crs: 'EPSG:4326',
+      maxPixels: 1e13,
+      fileFormat: 'GeoTIFF'
+    });
+  });
+});
+
+// Or export a single multi-band GeoTIFF with all years for selected class
+var multiBandClassImage = ee.ImageCollection(years.map(function(year) {
+  var image = lc.filter(ee.Filter.calendarRange(year, year, 'year')).first();
+  var classMask = image.eq(classValue);
+  return classMask.rename('Class' + classValue + '_' + year);
+})).toBands();
+
+Export.image.toDrive({
+  image: multiBandClassImage,
+  description: 'LandCover_Class' + classValue + '_AllYears',
+    folder: 'MODIS_LandCover_Class' + classValue,
+  fileNamePrefix: 'LC_Class' + classValue + '_AllYears',
+  region: aoi,
+   crs: 'EPSG:4326',
+  scale: 500,
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF'
+});
+
+
+
+
+
+
