@@ -1,0 +1,52 @@
+var roi = table;
+Map.centerObject(roi);
+Map.addLayer(roi);
+
+
+/*
+Value  Group     Runoffpotential   Texture
+1      A            Very low        Sand, gravel — high infiltration
+2      B             Low            Silt loam — moderate infiltration
+3      C             High           Sandy clay loam — slow infiltration
+4      D            Very high       Clay — very slow infiltration
+5–7    A/D, B/D, C/D  Dual — seasonally wet soils
+
+
+*/
+
+// ── 1. Load HSG from POLARIS (publicly available in GEE) ─────────────────
+var hsg = ee.Image("users/jdeines/statsgo2_hsg");
+
+
+// ── 2. Define Area of Interest ───────────────────────────────────────────
+var aoi = table; 
+// Replace with your region, e.g.:
+// var aoi = table; // if you imported a shapefile as an asset
+
+// ── 3. Clip to AOI ────────────────────────────────────────────────────────
+var hsg_clip = hsg.clip(aoi);
+
+// ── 4. Visualize on Map ───────────────────────────────────────────────────
+var palette = [
+  '1a9641',  // A  → green
+  'a6d96a',  // B  → light green
+  'fdae61',  // C  → orange
+  'd7191c'   // D  → red
+];
+
+Map.centerObject(aoi, 7);
+Map.addLayer(hsg_clip, {min:1, max:4, palette: palette}, 'Hydrologic Soil Group');
+
+// ── 5. Export as GeoTIFF to Google Drive ──────────────────────────────────
+Export.image.toDrive({
+  image: hsg_clip.toByte(),
+  description: 'HydrologicSoilGroup_ABCD',
+  folder: 'GEE_Exports',
+  fileNamePrefix: 'HSG_ABCD',
+  region: aoi,
+  scale: 30,                  // POLARIS native resolution = 30 m
+  crs: 'EPSG:4326',
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF'       // ✅ only valid format for toDrive
+});
+
