@@ -1,0 +1,237 @@
+/ ============================================================
+//   MODIS Vegetation Indices: NDVI | VCI | SAVI
+//   Period : January–December (ALL MONTHS) | Years: 2003–2025
+//   Dataset: MOD13Q1 v061 (native 250 m, analysed at 500 m)
+// ============================================================
+
+// -----------------------------------------------------------
+// 0. STUDY AREA
+// -----------------------------------------------------------
+var roi = table;
+Map.centerObject(roi, 5);
+Map.addLayer(roi, {color: 'white'}, 'Study Area');
+
+// -----------------------------------------------------------
+// 1. PARAMETERS
+// -----------------------------------------------------------
+var startYear = 2003;
+var endYear   = 2025;
+var years     = ee.List.sequence(startYear, endYear);
+var months    = ee.List.sequence(1, 12);
+
+var collection   = 'MODIS/061/MOD13Q1';
+var SCALE_FACTOR = 0.0001;
+var SAVI_L       = 0.5;
+
+// VCI is sensitive to outliers, so the 5th and 95th percentiles are
+// used instead of the absolute minimum and maximum.
+var P_LOW  = 5;
+var P_HIGH = 95;
+
+// MOD13Q1 is 250 m, but the analysis is run at 500 m. Finer
+// spatial detail is therefore partly lost (see the note in section 7).
+var ANALYSIS_SCALE = 500;
+
+// -----------------------------------------------------------
+// 2. HELPER: one mean image per year-month
+// -----------------------------------------------------------
+var buildMonthlyImage = function(yearMonth) {
+  yearMonth = ee.Number(yearMonth);
+  var year  = yearMonth.divide(100).floor().int();
+  var month = yearMonth.mod(100).int();
+
+  var start = ee.Date.fromYMD(year, month, 1);
+  var end   = start.advance(1, 'month');
+
+  var img = ee.ImageCollection(collection)
+              .filterDate(start, end)
+              .filterBounds(roi)
+              .select(['NDVI', 'sur_refl_b01', 'sur_refl_b02'])
+              .mean();
+
+  var ndvi = img.select('NDVI').multiply(SCALE_FACTOR).rename('NDVI');
+  var red  = img.select('sur_refl_b01').multiply(SCALE_FACTOR).rename('red');
+  var nir  = img.select('sur_refl_b02').multiply(SCALE_FACTOR).rename('NIR');
+
+  // SAVI = ((NIR - Red) / (NIR + Red + L)) * (1 + L)
+  var savi = nir.subtract(red)
+               .divide(nir.add(red).add(SAVI_L))
+               .multiply(1 + SAVI_L)
+               .rename('SAVI');
+
+  return ndvi.addBands(savi)
+             .set('year',  year)
+             .set('month', month)
+             .set('yearMonth', yearMonth)
+             .set('system:time_start', start.millis())
+             .clip(roi);
+};
+
+// -----------------------------------------------------------
+// 3. YEAR-MONTH LIST & MONTHLY COLLECTION
+// -----------------------------------------------------------
+var yearMonthList = years.map(function(yr) {
+  return months.map(function(mo) {
+    return ee.Number(yr).multiply(100).add(mo);
+  });
+}).flatten();
+
+var monthlyCol = ee.ImageCollection(yearMonthList.map(buildMonthlyImage));
+
+// -----------------------------------------------------------
+// 4. VCI — per-calendar-month climatology using P5 / P95
+//    VCI = (NDVI - P5_month) / (P95_month - P5_month) * 100
+//    Result is clamped to 0–100 because values below P5 or above
+//    P95 would otherwise fall outside the VCI range.
+//    The 12 climatology images are computed once, not once per image.
+// -----------------------------------------------------------
+var climatology = ee.ImageCollection(months.map(function(m) {
+  m = ee.Number(m);
+  var pct = monthlyCol
+    .filter(ee.Filter.eq('month', m))
+    .select('NDVI')
+    .reduce(ee.Reducer.percentile([P_LOW, P_HIGH]));
+  return pct.rename(['ndvi_low', 'ndvi_high']).set('month', m);
+}));
+
+var monthlyColVCI = monthlyCol.map(function(img) {
+  var clim = ee.Image(climatology.filter(ee.Filter.eq('month', img.get('month'))).first());
+  var low  = clim.select('ndvi_low');
+  var high = clim.select('ndvi_high');
+
+  var vci = img.select('NDVI')
+               .subtract(low)
+               .divide(high.subtract(low))
+               .multiply(100)
+               .clamp(0, 100)
+               .rename('VCI');
+  return img.addBands(vci);
+});
+
+// -----------------------------------------------------------
+// 5. VISUALISATION
+// -----------------------------------------------------------
+var ndviVis = {min: -0.1, max: 0.9, palette: ['#d73027','#f46d43','#fdae61',
+               '#fee08b','#d9ef8b','#a6d96a','#66bd63','#1a9850']};
+var saviVis = {min: -0.1, max: 0.7, palette: ['#8c510a','#bf812d','#dfc27d',
+               '#f6e8c3','#c7eae5','#80cdc1','#35978f','#01665e']};
+var vciVis  = {min: 0,    max: 100, palette: ['#d7191c','#fdae61','#ffffbf',
+               '#a6d96a','#1a9641']};
+
+var lastMonth = monthlyColVCI.sort('system:time_start', false).first();
+Map.addLayer(lastMonth.select('NDVI'), ndviVis, 'NDVI – Latest Month');
+Map.addLayer(lastMonth.select('SAVI'), saviVis, 'SAVI – Latest Month');
+Map.addLayer(lastMonth.select('VCI'),  vciVis,  'VCI  – Latest Month');
+
+// -----------------------------------------------------------
+// 6. TIME-SERIES CHARTS (monthly)
+// -----------------------------------------------------------
+var makeChart = function(band, name, color, vmin, vmax, vTitle) {
+  return ui.Chart.image.series({
+    imageCollection: monthlyColVCI.select(band),
+    region         : roi,
+    reducer        : ee.Reducer.mean(),
+    scale          : ANALYSIS_SCALE,
+    xProperty      : 'system:time_start'
+  })
+  .setSeriesNames(['Mean ' + name])
+  .setOptions({
+    title      : 'MODIS ' + name + ' – Monthly Mean (' + startYear + '–' + endYear + ')',
+    hAxis      : {title: 'Date', format: 'MMM yyyy'},
+    vAxis      : {title: vTitle, viewWindow: {min: vmin, max: vmax}},
+    lineWidth  : 1,
+    pointSize  : 2,
+    colors     : [color],
+    curveType  : 'function'
+  });
+};
+
+print(makeChart('NDVI', 'NDVI', '#1a9850', -0.1, 1, 'NDVI'));
+print(makeChart('SAVI', 'SAVI', '#bf812d', -0.1, 1, 'SAVI'));
+print(makeChart('VCI',  'VCI',  '#2166ac',  0, 100, 'VCI (%)'));
+
+// -----------------------------------------------------------
+// 7. EXPORT — all year-months in ONE file per index
+//    Band naming: Y<year>_M<month2digit>, e.g. Y2003_M01
+//
+//    NOTE ON SCALE: MOD13Q1 is 250 m, but 500 m is used here.
+//    Exporting with scale = 500 alone would subsample the 250 m
+//    pixels (nearest neighbour). To make the 500 m product a true
+//    aggregate, the 250 m pixels are first averaged with
+//    reduceResolution and then reprojected to 500 m. This
+//    inevitably causes a partial loss of spatial detail.
+// -----------------------------------------------------------
+var nativeProj = ee.ImageCollection(collection).first().select('NDVI').projection();
+
+var buildMultiBand = function(index) {
+  var bandList = yearMonthList.map(function(ym) {
+    ym = ee.Number(ym).int();
+    var yr = ym.divide(100).floor().int();
+    var mo = ym.mod(100).int();
+
+    var img = ee.Image(monthlyColVCI
+                .filter(ee.Filter.eq('yearMonth', ym))
+                .first())
+                .select([index]);
+
+    var bandName = ee.String('Y')
+                     .cat(yr.format('%d'))
+                     .cat('_M')
+                     .cat(mo.format('%02d'));
+    return img.rename(bandName);
+  });
+  return ee.ImageCollection(bandList).toBands();
+};
+
+var to500m = function(image) {
+  return image
+    .setDefaultProjection(nativeProj)
+    .reduceResolution({reducer: ee.Reducer.mean(), maxPixels: 1024})
+    .reproject({crs: nativeProj, scale: ANALYSIS_SCALE});
+};
+
+var exportIndex = function(index, label) {
+  var img = to500m(buildMultiBand(index)).clip(roi);
+  Export.image.toDrive({
+    image          : img,
+    description    : 'MODIS_' + label + '_Monthly_' + startYear + '_' + endYear,
+    folder         : 'GEE',
+    fileNamePrefix : label + '_Monthly_' + startYear + '_' + endYear,
+    region         : roi.geometry(),
+    scale          : ANALYSIS_SCALE,
+    crs            : 'EPSG:4326',
+    maxPixels      : 1e13,
+    fileFormat     : 'GeoTIFF'
+  });
+};
+
+exportIndex('NDVI', 'NDVI');
+exportIndex('SAVI', 'SAVI');
+exportIndex('VCI',  'VCI');
+
+// -----------------------------------------------------------
+// 8. LEGEND PANEL
+// -----------------------------------------------------------
+function makeLegend(title, palette, minVal, maxVal) {
+  var legend = ui.Panel({style: {position:'bottom-left', padding:'8px 15px'}});
+  legend.add(ui.Label(title, {fontWeight:'bold', fontSize:'13px'}));
+  var bar = ui.Thumbnail({
+    image : ee.Image.pixelLonLat().select(0),
+    params: {bbox:[0,0,1,0.1], dimensions:'200x20', min:0, max:1, palette: palette},
+    style : {stretch:'horizontal', margin:'4px 0'}
+  });
+  legend.add(bar);
+  legend.add(ui.Panel([
+    ui.Label(minVal, {margin:'0', fontSize:'11px'}),
+    ui.Label(maxVal, {margin:'0', textAlign:'right', stretch:'horizontal', fontSize:'11px'})
+  ], ui.Panel.Layout.flow('horizontal')));
+  return legend;
+}
+
+Map.add(makeLegend('NDVI', ndviVis.palette, '-0.1', '0.9'));
+
+// -----------------------------------------------------------
+print('✅ Script loaded. Check Tasks panel to run exports.');
+print('ℹ️  ' + (endYear - startYear + 1) * 12 + ' monthly images (' +
+      (endYear - startYear + 1) + ' yrs × 12 mo). VCI uses P' + P_LOW + '/P' + P_HIGH +
+      '; analysis scale = ' + ANALYSIS_SCALE + ' m.');
