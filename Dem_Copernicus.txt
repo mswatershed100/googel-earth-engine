@@ -1,0 +1,116 @@
+Map.centerObject(table);
+Map.addLayer(table);
+
+var geometry = table
+
+//COPERNICUS
+// Load the Copernicus DEM data
+var dataset = ee.ImageCollection('COPERNICUS/DEM/GLO30').filterBounds(geometry);
+var elevationVis = {
+  min: 0.0,
+  max: 2500.0,
+  palette: ['0000ff','00ffff','ffff00','ff0000','ffffff'],
+};
+var elevation = dataset.select('DEM')
+
+// Define a function to compute slope and aspect for each image
+var calculateSlopeAspect = function(image) {
+  // Compute slope and aspect
+  var slope = ee.Terrain.slope(image);
+  var aspect = ee.Terrain.aspect(image);
+  
+  // Return the image with new bands for slope and aspect
+  return image.addBands(slope.rename('slope')).addBands(aspect.rename('aspect'));
+};
+
+elevation=ee.Join.saveAll("match").apply(elevation,elevation,ee.Filter.withinDistance({distance:300, leftField:'.geo', rightField: '.geo', maxError:100}))
+
+elevation=ee.ImageCollection(elevation).map(function(im){
+  var extendedIM=ee.ImageCollection(ee.List(im.get("match"))).mosaic().setDefaultProjection(im.projection())
+  return calculateSlopeAspect(extendedIM).clip(im.geometry())
+})
+
+elevation=elevation.mosaic()
+
+// Clip DEM, slope and aspect bands to the table boundary
+elevation=elevation.clip(table)
+
+// Compute classified slope (in percent) from the final mosaicked slope band (degrees)
+var slopePercent = elevation.select('slope').divide(180).multiply(Math.PI).tan().multiply(100);
+var slopeClassified = slopePercent.expression(
+    "(b('slope') <= 3) ? 1" +
+    ": (b('slope') <= 12) ? 2" +
+    ": (b('slope') <= 20) ? 3" +
+    ": (b('slope') <= 35) ? 4" +
+    ": 5",
+    {'slope': slopePercent}
+);
+
+// Visualize the mosaic
+Map.addLayer(elevation.select('DEM'), elevationVis, 'DEM mosaic');
+Map.addLayer(elevation.select('slope'), {min: 0, max: 45, palette: ['blue', 'green', 'yellow', 'orange', 'red']}, 'Slope');
+Map.addLayer(elevation.select('aspect'), {min: 0, max: 360, palette: ['blue', 'cyan', 'green', 'yellow', 'orange', 'red']}, 'Aspect');
+
+
+// Print the image collection to see the number of images
+print('Number of copernicus Images:', dataset.size());
+print(elevation)
+
+
+Export.image.toDrive({
+  image:elevation.select('DEM'),
+  description:'dem_COPERNICUS',
+  folder: 'gee', 
+  scale:30,
+  region:geometry,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+  });
+
+
+
+Export.image.toDrive({
+  image:elevation.select('slope'),
+  description:'slope_COPERNICUS_degree',
+  folder: 'gee', 
+  scale:30,
+  region:geometry,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+  });
+
+
+// Export Slope Classified
+Export.image.toDrive({
+  image: slopeClassified,
+  description: 'Slope_Cls_COPERNICUS',
+  folder: 'gee',
+  scale: 30,
+  region: table,
+   crs: 'EPSG:4326', 
+  maxPixels: 1e9
+});
+
+Export.image.toDrive({
+  image: slopePercent,  // Changed from elevation.select('slope')
+  description:'slope_COPERNICUS_percent',
+  folder: 'gee', 
+  scale:30,
+  region:geometry,
+  crs: 'EPSG:4326',
+  maxPixels:1e9
+});
+
+
+Export.image.toDrive({
+  image:elevation.select('aspect'),
+  description:'aspect_COPERNICUS',
+  folder: 'gee', 
+  scale:30,
+  region:geometry,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+  });
