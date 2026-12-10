@@ -1,0 +1,23 @@
+Map.centerObject(table);
+Map.addLayer(table);
+
+var landcover = ee.ImageCollection("COPERNICUS/Landcover/100m/Proba-V-C3/Global")
+.filterBounds(table)
+.filterDate('2015-01-01','2020-01-01')
+.select('discrete_classification');
+print(landcover,'landcover');
+
+var lancover_2019 = ee.Image('COPERNICUS/Landcover/100m/Proba-V-C3/Global/2019')
+.select('discrete_classification')
+.clip(table);
+Map.addLayer(lancover_2019.randomVisualizer(),{},'lancover_2019');
+
+
+Export.image.toDrive({
+  image:lancover_2019,
+  description:'lancover_2019',
+  scale:100,
+  region:table,
+  maxPixels:1e9
+});
+
