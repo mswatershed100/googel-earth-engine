@@ -1,0 +1,65 @@
+//////////  Dynamic World Land Use 2021  ////////////////////
+
+// Filter the ImageCollection for 2021 and clip to geometry
+var dw_2021 = ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1")
+  .filterDate('2021-01-01', '2022-01-01')
+  .filterBounds(geometry)
+  .select('label')
+  .mode()  // Most frequent class per pixel across the year
+  .clip(geometry);
+
+// Visualize on map
+var dwVisParams = {
+  min: 0,
+  max: 8,
+  palette: [
+    '#419bdf', // Water
+    '#397d49', // Trees
+    '#88b053', // Grass
+    '#7a87c6', // Flooded vegetation
+    '#e49635', // Crops
+    '#dfc35a', // Shrub & Scrub
+    '#c4281b', // Built Area
+    '#a59b8f', // Bare ground
+    '#b39fe1'  // Snow & Ice
+  ]
+};
+
+Map.addLayer(dw_2021, dwVisParams, 'Dynamic World Label 2021');
+
+// Export Land Use Classification 2021
+Export.image.toDrive({
+  image: dw_2021,
+  description: 'Land_Use_Sentinel_2021',
+  folder: 'gee',
+  fileNamePrefix: 'Land_Use_DynamicWorld_2021',
+  region: geometry,
+  crs: 'EPSG:4326',
+  scale: 10,
+  maxPixels: 1e9,
+  fileFormat: 'GeoTIFF'
+});
+
+//////////  Dynamic World Land Use 2020  ////////////////////
+
+var dw_2020 = ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1")
+  .filterDate('2020-01-01', '2021-01-01')
+  .filterBounds(geometry)
+  .select('label')
+  .mode()
+  .clip(geometry);
+
+Map.addLayer(dw_2020, dwVisParams, 'Dynamic World Label 2020');
+
+// Export Land Use Classification 2020
+Export.image.toDrive({
+  image: dw_2020,
+  description: 'Land_Use_DynamicWorld_sentinel_2020',
+  folder: 'gee',
+  fileNamePrefix: 'Land_Use_DynamicWorld_2020',
+  region: geometry,
+  crs: 'EPSG:4326',
+  scale: 10,
+  maxPixels: 1e9,
+  fileFormat: 'GeoTIFF'
+});
