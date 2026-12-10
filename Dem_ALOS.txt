@@ -1,0 +1,86 @@
+Map.centerObject(table);
+Map.addLayer(table);
+
+var geometry = table;
+
+// JAXA ALOS AW3D30 DEM (this is an ImageCollection of tiles, not a single Image)
+var dem = ee.ImageCollection("JAXA/ALOS/AW3D30/V4_1")
+  .filterBounds(table)
+  .select('DSM')
+  .mosaic()
+  .clip(table);
+
+var elevationVis = {
+  min: 0.0,
+  max: 2500.0,
+  palette: ['0000ff','00ffff','ffff00','ff0000','ffffff'],
+};
+
+var demStats = dem.reduceRegion({
+  reducer: ee.Reducer.minMax(),
+  geometry: table,
+  scale: 30,
+  maxPixels: 1e9
+});
+print('DEM min/max:', demStats);
+
+
+
+// Compute slope and aspect, then clip to table
+var slope = ee.Terrain.slope(dem).clip(table);
+
+// Combine DEM, slope, aspect into a single image
+var elevation = dem.rename('DEM')
+  .addBands(slope.rename('slope'))
+  .addBands(aspect.rename('aspect'));
+
+// Compute classified slope (in percent) from the slope band (degrees)
+var slopePercent = elevation.select('slope').divide(180).multiply(Math.PI).tan().multiply(100);
+var slopeClassified = slopePercent.expression(
+    "(b('slope') <= 3) ? 1" +
+    ": (b('slope') <= 12) ? 2" +
+    ": (b('slope') <= 20) ? 3" +
+    ": (b('slope') <= 35) ? 4" +
+    ": 5",
+    {'slope': slopePercent}
+).clip(table);
+
+// Visualize
+Map.addLayer(elevation.select('DEM'), elevationVis, 'DEM ALOS');
+Map.addLayer(elevation.select('slope'), {min: 0, max: 45, palette: ['blue', 'green', 'yellow', 'orange', 'red']}, 'Slope');
+Map.addLayer(elevation.select('aspect'), {min: 0, max: 360, palette: ['blue', 'cyan', 'green', 'yellow', 'orange', 'red']}, 'Aspect');
+
+print('ALOS AW3D30 DEM clipped:', elevation);
+
+Export.image.toDrive({
+  image: elevation.select('DEM'),
+  description: 'dem30_ALOS',
+  folder: 'gee',
+  scale: 30,
+  region: table,
+  crs: 'EPSG:4326',
+  maxPixels: 1e9
+});
+
+Export.image.toDrive({
+  image: slopePercent.rename('slope_percent'),
+  description: 'slope30_ALOS_percent',
+  folder: 'gee',
+  scale: 30,
+  region: table,
+  crs: 'EPSG:4326',
+  maxPixels: 1e9
+});
+
+
+// Export Slope Classified
+Export.image.toDrive({
+  image: slopeClassified,
+  description: 'Slope_Cls_ALOS',
+  folder: 'gee',
+  scale: 30,
+  region: table,
+  crs: 'EPSG:4326',
+  maxPixels: 1e9
+});
+
