@@ -1,0 +1,134 @@
+
+Map.centerObject(table);
+Map.addLayer(table, {}, 'Study Area');
+
+// ---- WorldClim BIO V1 ----
+var clim = ee.Image('WORLDCLIM/V1/BIO').clip(table);
+
+// Variable config: band, output name, scale factor, unit, palette
+var tempPalette = ['blue', 'white', 'red'];
+var precPalette = ['white', 'lightblue', 'blue', 'darkblue'];
+var varPalette  = ['white', 'yellow', 'orange', 'red'];
+
+var VARS = [
+  {band: 'bio01', name: 'Annual_Mean_Temp',          scale: 0.1,  unit: '°C',  pal: tempPalette},
+  {band: 'bio02', name: 'Mean_Diurnal_Range',        scale: 0.1,  unit: '°C',  pal: varPalette},
+  {band: 'bio04', name: 'Temp_Seasonality',          scale: 0.01, unit: '°C (SD)', pal: varPalette},
+  {band: 'bio05', name: 'Max_Temp_Warmest_Month',    scale: 0.1,  unit: '°C',  pal: tempPalette},
+  {band: 'bio06', name: 'Min_Temp_Coldest_Month',    scale: 0.1,  unit: '°C',  pal: tempPalette},
+  {band: 'bio07', name: 'Temp_Annual_Range',         scale: 0.1,  unit: '°C',  pal: varPalette},
+  {band: 'bio12', name: 'Annual_Precipitation',      scale: 1,    unit: 'mm',  pal: precPalette},
+  {band: 'bio13', name: 'Precip_Wettest_Month',      scale: 1,    unit: 'mm',  pal: precPalette},
+  {band: 'bio14', name: 'Precip_Driest_Month',       scale: 1,    unit: 'mm',  pal: precPalette},
+  {band: 'bio15', name: 'Precip_Seasonality_CV',     scale: 1,    unit: '%',   pal: varPalette}
+];
+
+// Build one multi-band image with scaled values
+var bands = VARS.map(function(v) {
+  return clim.select(v.band).multiply(v.scale).rename(v.name);
+});
+var bio = ee.Image.cat(bands);
+print('BIO image (scaled)', bio);
+
+// ---- Ground station ----
+var Station_01 = ee.Geometry.Point([51.65, 29.00]);
+var stationFeatures = ee.FeatureCollection([
+  ee.Feature(Station_01, {label: 'Station_01'})
+]);
+Map.addLayer(stationFeatures, {color: 'red'}, 'Ground Stations');
+
+// ---- Reduce over study area and at station (all bands at once) ----
+var areaMean = bio.reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: table.geometry(),
+  scale: 1000,
+  maxPixels: 1e13
+});
+print('Study Area means', areaMean);
+
+var stationValue = bio.reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: Station_01,
+  scale: 1000,
+  maxPixels: 1e13
+});
+print('Station_01 values', stationValue);
+
+// ---- Per-variable: map layer (min/max from study area), chart, export ----
+VARS.forEach(function(v) {
+  var img = bio.select(v.name);
+
+  // Auto-stretch using 2nd-98th percentile over the study area
+  var pct = img.reduceRegion({
+    reducer: ee.Reducer.percentile([2, 98]),
+    geometry: table.geometry(),
+    scale: 1000,
+    maxPixels: 1e13
+  });
+  var vis = {
+    min: pct.get(v.name + '_p2'),
+    max: pct.get(v.name + '_p98'),
+    palette: v.pal
+  };
+  // Layer parameters must be client-side, so evaluate then add
+  ee.Dictionary(vis).evaluate(function(visParams) {
+    Map.addLayer(img, visParams, v.name, false);
+  });
+
+  // Chart: Study Area vs Station
+  var compareFeatures = ee.FeatureCollection([
+    ee.Feature(null, {name: 'Study Area', value: areaMean.get(v.name)}),
+    ee.Feature(null, {name: 'Station_01', value: stationValue.get(v.name)})
+  ]);
+  var chart = ui.Chart.feature.byFeature(compareFeatures, 'name', 'value')
+    .setChartType('ColumnChart')
+    .setOptions({
+      title: v.name.replace(/_/g, ' ') + ' (WorldClim BIO V1, ' + v.band + ')',
+      vAxis: {title: v.unit},
+      hAxis: {title: 'Location'},
+      legend: {position: 'none'}
+    });
+  print(chart);
+
+  // Export: single-band GeoTIFF
+  Export.image.toDrive({
+    image: img,
+    description: v.name + '_WorldClimV1',
+    folder: 'GEE',
+    fileNamePrefix: v.name.toLowerCase() + '_worldclim_v1',
+    region: table.geometry(),
+    scale: 1000,
+    maxPixels: 1e13
+  });
+});
+
+// ---- Summary table (Study Area mean vs Station) ----
+var summary = ee.FeatureCollection(VARS.map(function(v) {
+  return ee.Feature(null, {
+    band: v.band,
+    variable: v.name,
+    unit: v.unit,
+    study_area_mean: areaMean.get(v.name),
+    station_01: stationValue.get(v.name)
+  });
+}));
+print('Summary table', summary);
+
+Export.table.toDrive({
+  collection: summary,
+  description: 'BIO_Summary_StudyArea_vs_Station',
+  folder: 'GEE',
+  fileNamePrefix: 'bio_summary',
+  fileFormat: 'CSV'
+});
+
+// ---- Optional: one multi-band GeoTIFF with all variables ----
+Export.image.toDrive({
+  image: bio,
+  description: 'All_BIO_Selected_WorldClimV1',
+  folder: 'GEE',
+  fileNamePrefix: 'bio_selected_worldclim_v1',
+  region: table.geometry(),
+  scale: 1000,
+  maxPixels: 1e13
+});
