@@ -1,0 +1,390 @@
+var GLDAS=ee.ImageCollection("NASA/GLDAS/V021/NOAH/G025/T3H")
+ //GLDAS-2.1: Global Land Data Assimilation System
+var table = ee.FeatureCollection("users/mswatershed/Kalmehran");
+Map.centerObject(table);
+Map.addLayer(table);
+// clip
+function clip(image){
+  return image.clip(table);
+}
+
+function mean(start,end,images,unit){
+  start = ee.Date(start);
+  end   = ee.Date(end);
+  var count = end.difference(start, unit).round();
+  var list = ee.List.sequence(0, count.add(-1));
+  return ee.ImageCollection(list.map(function(list){
+    list = ee.Number(list);
+    var meanimage = images.filterDate(start.advance(list, unit), start.advance(list.add(1),unit)).mean();
+    return meanimage
+    .set('system:time_start', start.advance(list, unit))
+    .set('date',start.advance(list, unit).format('yyyy-MM'));
+  }));
+}
+
+
+
+
+
+var temporalCollection = function(collection, start, count, interval, units){
+  
+  var sequence = ee.List.sequence(0, ee.Number(count).subtract(1))
+  var originDate = ee.Date(start);
+  
+  return ee.ImageCollection(sequence.map(function(i){
+    
+    var startDate = originDate.advance(ee.Number(interval).multiply(i),units);
+    var endDate = originDate.advance(ee.Number(interval).multiply(ee.Number(i).add(1)),units);
+    
+    return collection.filterDate(startDate, endDate).mean()
+    .set('system:time_start', startDate.millis())
+    .set('system:time_end', endDate.millis())
+    
+  }));
+  
+};
+
+
+//////////////Plant canopy surface water//////////////////////////
+
+var PCSW = GLDAS
+.filterDate('2001','2023')
+.filterBounds(table)
+.select('CanopInt_inst')
+.map(clip);
+
+var PCSW_Monthly = temporalCollection(PCSW, '2001', 264, 1, 'month');
+
+
+
+//print('PCSW_Monthly',(ui.Chart.image.series(PCSW_Monthly, table, ee.Reducer.mean(),1000, 'system:time_start')))
+
+
+Export.image.toDrive({
+  image:PCSW_Monthly.toBands(),
+  description:'CanopInt_inst',
+  folder: 'Gldas', 
+  scale:1000,
+  region:table,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+});
+
+
+//////////////Storm surface runoff//////////////////////////
+
+var SSR = GLDAS
+.filterDate('2001','2023')
+.filterBounds(table)
+.select('Qs_acc')
+.map(clip);
+
+var SSR_Monthly = temporalCollection(SSR, '2001', 264, 1, 'month');
+
+
+
+//print('SSR_Monthly',(ui.Chart.image.series(SSR_Monthly, table, ee.Reducer.mean(),1000, 'system:time_start')))
+
+
+Export.image.toDrive({
+  image:SSR_Monthly.toBands(),
+  description:'Qs_acc',
+  folder: 'Gldas', 
+  scale:1000,
+  region:table,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+});
+
+
+
+////////////////  Baseflow-groundwater runoff             /////////////////////////////
+var BASEFLOW = GLDAS
+.filterDate('2001','2023')
+.filterBounds(table)
+.select('Qsb_acc')
+.map(clip);
+
+var BASEFLOW_Monthly = temporalCollection(BASEFLOW, '2001', 264, 1, 'month');
+
+Export.image.toDrive({
+  image:BASEFLOW_Monthly.toBands(),
+  description:'Qsb_acc',
+  folder: 'Gldas', 
+  scale:1000,
+  region:table,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+});
+
+
+//print('BASEFLOW_Monthly',(ui.Chart.image.series(BASEFLOW_Monthly, table, ee.Reducer.mean(),1000, 'system:time_start')))
+
+
+
+
+////////////////////Snow melt/////////////////////////////
+
+var SNOWMELT = GLDAS
+.filterDate('2001','2023')
+.filterBounds(table)
+.select('Qsm_acc')
+.map(clip);
+
+var SNOWMELT_Monthly = temporalCollection(SNOWMELT, '2001', 264, 1, 'month');
+
+
+Export.image.toDrive({
+  image:SNOWMELT_Monthly.toBands(),
+  description:'Qsm_acc',
+  folder: 'Gldas', 
+  scale:1000,
+  region:table,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+});
+
+
+
+//print('SNOWMELT_Monthly',(ui.Chart.image.series(SNOWMELT_Monthly, table, ee.Reducer.mean(),1000, 'system:time_start')))
+
+
+
+
+////////////////////Root zone soil moisture/////////////////////////////
+
+var RZSM = GLDAS
+.filterDate('2001','2023')
+.filterBounds(table)
+.select('RootMoist_inst')
+.map(clip);
+
+var RZSM_Monthly = temporalCollection(RZSM, '2001', 264, 1, 'month');
+
+Export.image.toDrive({
+  image:RZSM_Monthly.toBands(),
+  description:'RootMoist_inst',
+  folder: 'Gldas', 
+  scale:1000,
+  region:table,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+});
+
+
+//print('RZSM_Monthly',(ui.Chart.image.series(RZSM_Monthly, table, ee.Reducer.mean(),1000, 'system:time_start')))
+
+
+
+
+////////////////////Snow depth water equivalent/////////////////////////////
+
+var SNOW_Depth = GLDAS
+.filterDate('2001','2023')
+.filterBounds(table)
+.select('SWE_inst')
+.map(clip);
+
+var SNOW_Depth_Monthly = temporalCollection(SNOW_Depth, '2001', 264, 1, 'month');
+
+
+
+//print('SNOW_Depth_Monthly',(ui.Chart.image.series(SNOW_Depth_Monthly, table, ee.Reducer.mean(),1000, 'system:time_start')))
+
+
+
+Export.image.toDrive({
+  image:SNOW_Depth_Monthly.toBands(),
+  description:'SWE_inst',
+  folder: 'Gldas', 
+  scale:1000,
+  region:table,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+});
+
+
+
+
+
+
+
+
+
+
+
+
+
+//////////////////////soil Moisture//////////////////////
+var sm_10 = GLDAS
+.filterDate('2000','2026')
+.filterBounds(table)
+.select('SoilMoi0_10cm_inst')
+.map(clip);
+var smMonthly_10 = temporalCollection(sm_10, '2001', 264, 1, 'month');
+
+
+//print('sm_10_Monthly',(ui.Chart.image.series(smMonthly_10, table, ee.Reducer.mean(),1000, 'system:time_start')))
+
+Export.image.toDrive({
+  image:smMonthly_10.toBands(),
+  description:'SoilMoi0_10cm_inst',
+  folder: 'Gldas', 
+  scale:1000,
+  region:table,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+});
+
+
+
+var smMean = smMonthly_10.mean();
+
+var smAnomaly = smMonthly_10.map(function(img){
+  return img.subtract(smMean)
+  .copyProperties(img, img.propertyNames())});
+
+
+//print('sm_10_Monthly_anomaly',(ui.Chart.image.series(smAnomaly, table, ee.Reducer.mean(),1000, 'system:time_start')))
+
+//Map.addLayer(smMonthly.toBands().clip(table),[],'smGLDAS',false);
+
+
+
+
+
+
+
+var sm_10_40 = GLDAS
+.filterDate('2000','2026')
+.filterBounds(table)
+.select('SoilMoi10_40cm_inst')
+.map(clip);
+var smMonthly_10_40 = temporalCollection(sm_10_40, '2001', 264, 1, 'month');
+
+
+
+//print('sm_10_40_Monthly',(ui.Chart.image.series(smMonthly_10_40, table, ee.Reducer.mean(),1000, 'system:time_start')))
+
+Export.image.toDrive({
+  image:smMonthly_10_40.toBands(),
+  description:'SoilMoi10_40cm_inst',
+  folder: 'Gldas', 
+  scale:1000,
+  region:table,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+});
+
+
+
+
+
+var sm_40_100 = GLDAS
+.filterDate('2000','2026')
+.filterBounds(table)
+.select('SoilMoi40_100cm_inst')
+.map(clip);
+var smMonthly_40_100 = temporalCollection(sm_40_100, '2001', 264, 1, 'month');
+
+
+
+//print('sm_40_100_Monthly',(ui.Chart.image.series(smMonthly_40_100, table, ee.Reducer.mean(),1000, 'system:time_start')))
+
+Export.image.toDrive({
+  image:smMonthly_40_100.toBands(),
+  description:'SoilMoi40_100cm_inst',
+  folder: 'Gldas', 
+  scale:1000,
+  region:table,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+});
+
+
+
+var sm_100_200 = GLDAS
+.filterDate('2000','2026')
+.filterBounds(table)
+.select('SoilMoi100_200cm_inst')
+.map(clip);
+var smMonthly_100_200 = temporalCollection(sm_100_200, '2001', 264, 1, 'month');
+
+
+
+//print('sm_100_200_Monthly',(ui.Chart.image.series(smMonthly_100_200, table, ee.Reducer.mean(),1000, 'system:time_start')))
+
+
+Export.image.toDrive({
+  image:smMonthly_100_200.toBands(),
+  description:'SoilMoi100_200cm_inst',
+  folder: 'Gldas', 
+  scale:1000,
+  region:table,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+});
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+//////////////////////////////////method 2////////////////////////////////////////
+
+var GLDAS_Parameter = GLDAS
+.filterDate('2000','2026')
+.filterBounds(table)
+.select('CanopInt_inst','Qs_acc','Qsb_acc','Qsm_acc','RootMoist_inst','SWE_inst')
+.map(clip);
+
+var GLDAS_Parameter_Monthly = temporalCollection(GLDAS_Parameter, '2001', 264, 1, 'month');
+
+
+//print('GLDAS_Parameter_Monthly',(ui.Chart.image.series(GLDAS_Parameter, table, ee.Reducer.mean(),1000, 'system:time_start')))
+
+
+
+
+
+//////////////////////all soil moisture//////////////////////////////
+//////////////////////soil Moisture//////////////////////
+var sm_0_200 = GLDAS
+.filterDate('2000','2026')
+.filterBounds(table)
+.select('SoilMoi0_10cm_inst','SoilMoi10_40cm_inst','SoilMoi40_100cm_inst','SoilMoi100_200cm_inst')
+.map(clip);
+
+var smMonthly_0_200 = temporalCollection(sm_0_200, '2000', 400, 1, 'month');
+
+
+print('smMonthly_0_200',(ui.Chart.image.series(smMonthly_0_200, table, ee.Reducer.mean(),1000, 'system:time_start')))
+
+Export.image.toDrive({
+  image:smMonthly_0_200.toBands(),
+  description:'SoilMoi0_200',
+  folder: 'Gldas', 
+  scale:1000,
+  region:table,
+ crs: 'EPSG:4326',
+  maxPixels:1e9
+ 
+});
