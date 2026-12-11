@@ -1,0 +1,156 @@
+var table = ee.FeatureCollection("users/mswatershed/Kalmehran");
+var CHIRPS_daily = ee.ImageCollection("UCSB-CHG/CHIRPS/DAILY");
+//CHIRPS Precipitation Daily:
+//Climate Hazards Center InfraRed Precipitation With Station Data (Version 2.0 Final) 
+////
+Map.centerObject(table);
+Map.addLayer(table);
+
+
+
+/////////////////////monthly is correct only for one years(select for one or several month and one yrear///////////////////////
+// clip
+function clip(image){
+  return image.clip(table);
+}
+
+
+
+// Make a date filter to get images in this date range.
+var time_start='2000'
+var time_end= '2026'
+
+
+var temporalCollection = function(collection, start, count, interval, units) {
+  // Create a sequence of numbers, one for each time interval.
+  var sequence = ee.List.sequence(0, ee.Number(count).subtract(1));
+
+  var originalStartDate = ee.Date(start);
+
+  return ee.ImageCollection(sequence.map(function(i) {
+    // Get the start date of the current sequence.
+    var startDate = originalStartDate.advance(ee.Number(interval).multiply(i), units);
+
+    // Get the end date of the current sequence.
+    var endDate = originalStartDate.advance(
+      ee.Number(interval).multiply(ee.Number(i).add(1)), units);
+    
+    return collection.filterDate(startDate, endDate)
+        .mean()
+        .clip(table)
+        .set('system:time_start', startDate.millis())
+        .set('system:time_end', endDate.millis());
+  }));
+};
+
+
+
+
+
+var chirps=ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY')
+.filterBounds(table)
+.select('precipitation')
+.filterDate(time_start,time_end)
+.map(clip)
+print(chirps);
+
+
+var chart = ui.Chart.image.series(chirps,table,
+ee.Reducer.mean(), 1000, 'system:time_start')
+.setChartType('ColumnChart')
+.setOptions({title:'precipitation changes_daily(CHIRPS)', vAxis:{title: 'precipitation mm/day'}, hAxis:{title:'date'},
+series:{0:{color:'black'}}});
+
+//print(chart,'chirps daily');
+
+
+/////////////////WEEKLY//////////////////////
+
+var Chirps_Weekly=temporalCollection(chirps,time_start,104,1,'week')
+//print('Chirps_Weekly',Chirps_Weekly);
+
+
+
+
+var chart_Weekly = ui.Chart.image.series(Chirps_Weekly,table,
+ee.Reducer.mean(), 1000, 'system:time_start')
+.setChartType('ColumnChart')
+.setOptions({title:'chirps', vAxis:{title: 'chirps'}, hAxis:{title:'date'},
+series:{0:{color:'black'}}});
+
+//print(chart_Weekly,'chart_Weekly');
+
+
+///////////////////MONTHLY////////////////
+
+var Chirps_Monthly=temporalCollection(chirps,time_start,313,1,'month')
+print('Chirps_Monthly',Chirps_Monthly);
+
+
+
+
+var chart_Monthly = ui.Chart.image.series(Chirps_Monthly,table,
+ee.Reducer.mean(), 1000, 'system:time_start')
+.setChartType('ScatterChart')
+.setOptions({title:'CHIRPS', vAxis:{title: 'CHIRPS'}, hAxis:{title:'date'},
+series:{0:{color:'blue'}}});
+
+print(chart_Monthly,'chart_Monthly');
+
+
+
+
+
+
+
+///////////////////Seasonal////////////////
+
+var Chirps_Seasonal=temporalCollection(chirps,time_start,8,3,'month')
+print('Chirps_Seasonal',Chirps_Seasonal);
+
+
+
+
+var chart_Seasonal = ui.Chart.image.series(Chirps_Seasonal,table,
+ee.Reducer.mean(), 1000, 'system:time_start')
+.setChartType('SteppedAreaChart')
+.setOptions({title:'Chirps', vAxis:{title: 'Chirps'}, hAxis:{title:'date'},
+series:{0:{color:'green'}}});
+
+//print(chart_Seasonal,'chart_Seasonal');
+
+
+
+
+
+///////////////////Yearly////////////////
+
+var Chirps_Yearly=temporalCollection(chirps,time_start,2,1,'year')
+print('Chirps_Yearly',Chirps_Yearly);
+
+
+
+
+var chart_Yearly = ui.Chart.image.series(Chirps_Yearly,table,
+ee.Reducer.mean(), 1000, 'system:time_start')
+.setChartType('LineChart')
+.setOptions({title:'Chirps', vAxis:{title: 'Chirps'}, hAxis:{title:'date'},
+series:{0:{color:'red'}}});
+
+//print(chart_Yearly,'chart_Yearly');
+
+
+
+
+
+
+Export.image.toDrive({
+  image:Chirps_Yearly.toBands().clip(table),
+  description:'Chirps_Yearly',
+  scale:1000,
+  region:table,
+  folder: 'Chirps', 
+   crs: 'EPSG:4326',
+  maxPixels:1e9
+});
+
