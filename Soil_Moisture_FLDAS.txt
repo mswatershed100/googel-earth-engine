@@ -1,0 +1,140 @@
+var FLDAS = ee.ImageCollection("NASA/FLDAS/NOAH01/C/GL/M/V001");
+
+var table = ee.FeatureCollection("users/mswatershed/Kalmehran");
+Map.centerObject(table);
+Map.addLayer(table);
+
+// clip
+function clip(image){
+  return image.clip(table);
+}
+
+// Monthly aggregation
+var temporalCollection = function(collection, start, count, interval, units){
+  var sequence   = ee.List.sequence(0, ee.Number(count).subtract(1));
+  var originDate = ee.Date(start);
+
+  return ee.ImageCollection(sequence.map(function(i){
+    var startDate = originDate.advance(ee.Number(interval).multiply(i), units);
+    var endDate   = originDate.advance(
+      ee.Number(interval).multiply(ee.Number(i).add(1)), units);
+
+    return collection.filterDate(startDate, endDate).mean()
+      .set('system:time_start', startDate.millis())
+      .set('system:time_end',   endDate.millis())
+      .set('system:index',      startDate.format('yyyy_MM'));
+  }));
+};
+
+/* ======================= 0–10 cm ======================= */
+var sm_10 = FLDAS
+  .filterDate('1990-01-01', '2026-01-01')
+  .filterBounds(table)
+  .select('SoilMoi00_10cm_tavg')
+  .map(clip);
+var smMonthly_10 = temporalCollection(sm_10, '1990-01-01', 432, 1, 'month');
+
+Export.image.toDrive({
+  image: smMonthly_10.toBands(),
+  description: 'SoilMoi00_10cm_tavg__tavg',
+  folder: 'FLDAS',
+  scale: 1000,
+  region: table.geometry(),
+  crs: 'EPSG:4326',
+  maxPixels: 1e9
+});
+
+/* ======================= Anomaly (0–10 cm) ======================= */
+var smMean    = smMonthly_10.mean();
+var smAnomaly = smMonthly_10.map(function(img){
+  return img.subtract(smMean)
+            .copyProperties(img, img.propertyNames());
+});
+
+/* ======================= 10–40 cm ======================= */
+var sm_10_40 = FLDAS
+  .filterDate('1990-01-01', '2026-01-01')
+  .filterBounds(table)
+  .select('SoilMoi10_40cm_tavg')
+  .map(clip);
+var smMonthly_10_40 = temporalCollection(sm_10_40, '1990-01-01', 432, 1, 'month');
+
+Export.image.toDrive({
+  image: smMonthly_10_40.toBands(),
+  description: 'SoilMoi10_40cm_tavg',
+  folder: 'FLDAS',
+  scale: 1000,
+  region: table.geometry(),
+  crs: 'EPSG:4326',
+  maxPixels: 1e9
+});
+
+/* ======================= 40–100 cm ======================= */
+var sm_40_100 = FLDAS
+  .filterDate('1990-01-01', '2026-01-01')
+  .filterBounds(table)
+  .select('SoilMoi40_100cm_tavg')
+  .map(clip);
+var smMonthly_40_100 = temporalCollection(sm_40_100, '1990-01-01', 432, 1, 'month');
+
+Export.image.toDrive({
+  image: smMonthly_40_100.toBands(),
+  description: 'SoilMoi40_100cm_tavg',
+  folder: 'FLDAS',
+  scale: 1000,
+  region: table.geometry(),
+  crs: 'EPSG:4326',
+  maxPixels: 1e9
+});
+
+/* ======================= 100–200 cm ======================= */
+// FIX: was 'SoilMoi40_100cm_tavg' → now 'SoilMoi100_200cm_tavg'
+var sm_100_200 = FLDAS
+  .filterDate('1990-01-01', '2026-01-01')
+  .filterBounds(table)
+  .select('SoilMoi100_200cm_tavg')
+  .map(clip);
+var smMonthly_100_200 = temporalCollection(sm_100_200, '1990-01-01', 432, 1, 'month');
+
+Export.image.toDrive({
+  image: smMonthly_100_200.toBands(),
+  description: 'SoilMoi100_200cm_tavg',
+  folder: 'FLDAS',
+  scale: 1000,
+  region: table.geometry(),
+  crs: 'EPSG:4326',
+  maxPixels: 1e9
+});
+
+/* ======================= All 4 layers combined ======================= */
+// FIX: 'SoilMoi0_10cm_tavg' → 'SoilMoi00_10cm_tavg' (double zero)
+var sm_0_200 = FLDAS
+  .filterDate('1990-01-01', '2026-01-01')
+  .filterBounds(table)
+  .select([
+    'SoilMoi00_10cm_tavg',
+    'SoilMoi10_40cm_tavg',
+    'SoilMoi40_100cm_tavg',
+    'SoilMoi100_200cm_tavg'
+  ])
+  .map(clip);
+
+var smMonthly_0_200 = temporalCollection(sm_0_200, '1990-01-01', 432, 1, 'month');
+
+print('smMonthly_0_200',
+  ui.Chart.image.series(smMonthly_0_200, table, ee.Reducer.mean(), 1000, 'system:time_start'));
+
+Export.image.toDrive({
+  image: smMonthly_0_200.toBands(),
+  description: 'SoilMoi0_200',
+  folder: 'FLDAS',
+  scale: 1000,
+  region: table.geometry(),
+  crs: 'EPSG:4326',
+  maxPixels: 1e9
+});
+
+
+
+
+
