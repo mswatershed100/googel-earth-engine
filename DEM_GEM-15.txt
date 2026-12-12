@@ -1,0 +1,107 @@
+// ---- GEM-15 ----
+// ============================================================
+// GEM-15 (15 m) DSM / DTM, slope, aspect for the AOI
+// Dataset: projects/climate-and-sustainability/assets/gem-15_v1
+// Credit: "This dataset is produced by Google" (CC-BY 4.0)
+// ============================================================
+// ============================================================
+// GEM-15 (15 m) DSM / DTM, slope, aspect for the AOI
+// Dataset: projects/climate-and-sustainability/assets/gem-15_v1
+// Credit: "This dataset is produced by Google" (CC-BY 4.0)
+// ============================================================
+
+//var table = ee.FeatureCollection("projects/dashtpalang/assets/DashtPalang");
+Map.centerObject(table);
+Map.addLayer(table, {}, 'AOI');
+
+var geometry = table;
+var aoi = table.geometry();
+
+// ---- Settings ----
+var TERRAIN_BAND = 'dtm';   // 'dtm' (bare earth) or 'dsm' (surface) used for slope/aspect
+var SCALE = 15;             // GEM-15 native resolution (m)
+
+// ---- GEM-15 collection ----
+var gem15 = ee.ImageCollection('projects/climate-and-sustainability/assets/gem-15_v1')
+  .select(['dsm', 'dtm']);
+var tiles = gem15.filterBounds(aoi);
+print('Number of GEM-15 tiles:', tiles.size());
+
+// ---- Slope / aspect per tile, in each tile's native UTM projection ----
+// Neighbouring tiles are mosaicked in first so tile edges are not distorted.
+var processed = tiles.map(function(im) {
+  var proj = im.projection();
+  var ext = ee.ImageCollection(gem15.filterBounds(im.geometry().buffer(100, 10)))
+    .mosaic()
+    .setDefaultProjection(proj);
+  var t = ext.select(TERRAIN_BAND);
+  var slope = ee.Terrain.slope(t).rename('slope');      // degrees
+  var aspect = ee.Terrain.aspect(t).rename('aspect');   // degrees
+  return im.select(['dsm', 'dtm'])
+    .addBands(slope)
+    .addBands(aspect)
+    .clip(im.geometry());
+});
+
+var mosaic = processed.mosaic().clip(table);
+
+var dem    = mosaic.select(TERRAIN_BAND).rename('DEM');
+var dsm    = mosaic.select('dsm');
+var dtm    = mosaic.select('dtm');
+var slope  = mosaic.select('slope');     // degrees
+var aspect = mosaic.select('aspect');    // degrees
+
+// ---- Slope in percent ----
+var slopePercent = slope.divide(180).multiply(Math.PI).tan().multiply(100)
+  .rename('slope_percent');
+
+// ---- Classified slope (percent): <=3, <=12, <=20, <=35, >35 ----
+var slopeClassified = ee.Image(3)
+  .where(slopePercent.lte(35), 2)
+  .where(slopePercent.lte(10), 1)
+  .rename('slope_class')
+  .updateMask(slopePercent.mask())
+  .toByte();
+
+// ---- Visualization ----
+var elevationVis = {
+  min: 0.0,
+  max: 2500.0,
+  palette: ['0000ff', '00ffff', 'ffff00', 'ff0000', 'ffffff']
+};
+
+Map.addLayer(dem, elevationVis, 'GEM-15 ' + TERRAIN_BAND.toUpperCase());
+Map.addLayer(dsm, elevationVis, 'GEM-15 DSM', false);
+Map.addLayer(dtm, elevationVis, 'GEM-15 DTM', false);
+Map.addLayer(slope,
+  {min: 0, max: 45, palette: ['blue', 'green', 'yellow', 'orange', 'red']},
+  'Slope (deg)');
+Map.addLayer(aspect,
+  {min: 0, max: 360, palette: ['blue', 'cyan', 'green', 'yellow', 'orange', 'red']},
+  'Aspect');
+Map.addLayer(slopeClassified,
+  {min: 1, max: 5, palette: ['green', 'yellow', 'orange', 'red', 'purple']},
+  'Slope class', false);
+
+print('Final mosaic bands:', mosaic.bandNames());
+
+// ---- Exports ----
+function exportImg(img, name) {
+  Export.image.toDrive({
+    image: img,
+    description: name,
+    folder: 'gee',
+    scale: SCALE,
+    region: geometry,
+    crs: 'EPSG:4326',
+    maxPixels: 1e10
+  });
+}
+
+exportImg(dem,             'dem_GEM15_' + TERRAIN_BAND);
+exportImg(dsm,             'dsm_GEM15');
+exportImg(dtm,             'dtm_GEM15');
+exportImg(slope,           'slope_GEM15_degree');
+exportImg(slopePercent,    'slope_GEM15_percent');
+exportImg(slopeClassified, 'Slope_Cls_GEM15');
+exportImg(aspect,          'aspect_GEM15');
