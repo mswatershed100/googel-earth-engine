@@ -1,0 +1,520 @@
+//https://claude.ai/chat/5b564099-cf5a-42a2-aa75-8c1c81d0db5d
+//https://claude.ai/chat/1ffe1980-9016-4755-b8e3-5e2b33de40f9
+//https://claude.ai/chat/3e3259f2-ce83-43da-99b8-e2318d1260fc
+//ahrain_en and chen 2019
+/*
+Chen Z, Zheng W, Yin W, Li X, Zhang G, Zhang J. 
+Improving the Spatial Resolution of GRACE-Derived Terrestrial Water Storage Changes
+in Small Areas Using the Machine Learning Spatial Downscaling Method. Remote Sensing.
+2021; 13(23):4760. 
+
+I've created a comprehensive code that:
+Key Features:
+1. TWS (Total Water Storage) Calculations:
+
+Original GRACE data at 55km resolution
+Downscaled GRACE data at 10km resolution using Random Forest
+Time series extraction at Station_01 for both resolutions
+
+2. GWS (Groundwater Storage) Calculations:
+
+Formula: GWS = TWS - SM - SWE - CW
+Where:
+
+SM = Total Soil Moisture (weighted average of all layers)
+SWE = Snow Water Equivalent
+CW = Canopy Water Storage
+
+
+Calculated for both original and downscaled data
+
+3. Time Series Charts:
+
+TWS Original (55km) at Station_01
+TWS Downscaled (10km) at Station_01
+GWS Original (55km) at Station_01
+GWS Downscaled (10km) at Station_01
+
+4. Exports Include:
+
+4 CSV files with time series data for Station_01
+4 multi-band images for the study area:
+
+TWS Original (55km)
+TWS Downscaled (10km)
+GWS Original (55km)
+GWS Downscaled (10km)
+
+
+
+All exports will be saved to a folder called "GRACE_TimeSeries" in your Google Drive.
+Check the Tasks tab to run the export tasks after the code executes.
+
+This is a commonly used simplified version in GRACE studies
+SM = Soil Moisture (all layers combined)
+SWE = Snow Water Equivalent
+
+
+Corrected band selection - Only using bands that actually exist in FLDAS:
+
+SoilMoi00_10cm_tavg
+SoilMoi10_40cm_tavg
+SoilMoi40_100cm_tavg
+SoilMoi100_200cm_tavg
+SWE_inst
+SnowDepth_inst, SnowCover_inst (for downscaling)
+
+
+
+What the Code Provides:
+✅ 4 Time Series Charts at Station_01:
+
+TWS Original (55km)
+TWS Downscaled (10km)
+GWS Original (55km)
+GWS Downscaled (10km)
+
+
+*/
+
+// ===================================================================
+// GRACE Downscaling with TWS and GWS Time Series (Study Area)
+// Based on Chen et al. (2019) - Remote Sensing
+// ===================================================================
+
+// ===================================================================
+// GRACE Downscaling with TWS and GWS Time Series (Study Area)
+// Based on Chen et al. (2019) - Remote Sensing
+// ===================================================================
+
+// Study Area (use your table or define a region)
+var studyArea = table; // Use your imported study area
+Map.centerObject(studyArea, 7);
+Map.addLayer(studyArea, {color: 'red'}, 'Study Area', false);
+
+// Time period
+var startDate = '2002-01-01';
+var endDate = '2024-12-31';
+
+print('=== TWS AND GWS TIME SERIES ANALYSIS ===');
+print('Time Period:', startDate, 'to', endDate);
+
+// ===================================================================
+// 1. DATA LOADING
+// ===================================================================
+
+print('\n--- Step 1: Loading Data ---');
+
+// Load GRACE Data (Original - 55km resolution)
+var grace = ee.ImageCollection("NASA/GRACE/MASS_GRIDS_V03/MASCON_CRI")
+  .select('lwe_thickness')
+  .filterDate(startDate, endDate)
+  .map(function(img){
+    var date = img.date().format('YYYY-MM');
+    return img.toInt()
+      .copyProperties(img, img.propertyNames())
+      .set('date', date);
+  });
+
+print('GRACE images:', grace.size());
+
+// Load FLDAS Data for hydrological components
+// Check available bands first
+var fldasSample = ee.ImageCollection("NASA/FLDAS/NOAH01/C/GL/M/V001")
+  .filterDate(startDate, endDate)
+  .first();
+print('Available FLDAS bands:', fldasSample.bandNames());
+
+// Load FLDAS with correct bands
+var fldas = ee.ImageCollection("NASA/FLDAS/NOAH01/C/GL/M/V001")
+  .select('SoilMoi00_10cm_tavg', 'SoilMoi10_40cm_tavg', 
+          'SoilMoi40_100cm_tavg', 'SoilMoi100_200cm_tavg',
+          'SWE_inst')
+  .filterDate(startDate, endDate)
+  .map(function(img){
+    var date = img.date().format('YYYY-MM');
+    return img
+      .copyProperties(img, img.propertyNames())
+      .set('date', date);
+  });
+
+print('FLDAS images:', fldas.size());
+
+// Load additional predictors for downscaling
+var fldas_full = ee.ImageCollection("NASA/FLDAS/NOAH01/C/GL/M/V001")
+  .select('SnowDepth_inst', 'SnowCover_inst', 'SWE_inst', 
+          'SoilMoi00_10cm_tavg', 'Rainf_f_tavg')
+  .filterDate(startDate, endDate)
+  .map(function(img){
+    var date = img.date().format('YYYY-MM');
+    return img
+      .copyProperties(img, img.propertyNames())
+      .set('date', date);
+  });
+
+var landcover = ee.ImageCollection("MODIS/061/MCD12Q1")
+  .select('LC_Type1').mode();
+
+// ===================================================================
+// 2. CALCULATE TOTAL SOIL MOISTURE
+// ===================================================================
+
+print('\n--- Step 2: Calculating Hydrological Components ---');
+
+// Function to calculate total soil moisture (weighted average)
+function calculateTotalSoilMoisture(image) {
+  var sm1 = image.select('SoilMoi00_10cm_tavg');
+  var sm2 = image.select('SoilMoi10_40cm_tavg');
+  var sm3 = image.select('SoilMoi40_100cm_tavg');
+  var sm4 = image.select('SoilMoi100_200cm_tavg');
+  
+  // Weighted average based on layer thickness (in cm)
+  // Layer 1: 0-10cm (10cm), Layer 2: 10-40cm (30cm)
+  // Layer 3: 40-100cm (60cm), Layer 4: 100-200cm (100cm)
+  var totalSM = sm1.multiply(10)
+    .add(sm2.multiply(30))
+    .add(sm3.multiply(60))
+    .add(sm4.multiply(100))
+    .divide(200) // Total depth
+    .rename('SM_total');
+  
+  return totalSM
+    .copyProperties(image, ['system:time_start', 'date']);
+}
+
+// Process hydrological components
+var soilMoisture = fldas.map(calculateTotalSoilMoisture);
+var swe = fldas.select('SWE_inst').map(function(img){
+  return img.rename('SWE').copyProperties(img, ['system:time_start', 'date']);
+});
+
+print('Hydrological components calculated');
+print('Soil Moisture images:', soilMoisture.size());
+print('SWE images:', swe.size());
+
+// ===================================================================
+// 3. DOWNSCALING GRACE USING RANDOM FOREST
+// ===================================================================
+
+print('\n--- Step 3: Downscaling GRACE Data ---');
+
+// Join FLDAS and GRACE by date
+var join = ee.Join.inner();
+var filter = ee.Filter.equals({
+  leftField: 'date', 
+  rightField: 'date'
+});
+
+var join_collection = ee.ImageCollection(join.apply(fldas_full, grace, filter));
+
+var collection = join_collection.map(function(feature){
+  var primary = ee.Image(feature.get('primary'));
+  var secondary = ee.Image(feature.get('secondary'));
+  return primary.addBands(secondary).addBands(landcover);
+});
+
+print('Joined collection size:', collection.size());
+
+// Downscale GRACE to 10km using Random Forest
+var grace10km = collection.map(function(img){
+  
+  var training = img.stratifiedSample({
+    numPoints: 100, 
+    classBand: 'lwe_thickness', 
+    region: studyArea, 
+    scale: 10000
+  });
+  
+  var model = ee.Classifier.smileRandomForest(80).train({
+    features: training, 
+    classProperty: 'lwe_thickness', 
+    inputProperties: img.bandNames()
+  }).setOutputMode('REGRESSION');
+  
+  var bands = img.bandNames().remove('lwe_thickness');
+  
+  var result = img.select(bands).classify(model)
+    .rename('TWS_downscaled').toFloat();
+  
+  return result
+    .copyProperties(img, img.propertyNames());
+});
+
+print('Downscaled GRACE (10km) created:', grace10km.size());
+
+// ===================================================================
+// 4. CALCULATE GROUNDWATER STORAGE (GWS)
+// ===================================================================
+
+print('\n--- Step 4: Calculating Groundwater Storage ---');
+
+// Note: FLDAS doesn't have Canopy Water, so we use:
+// GWS = TWS - SM - SWE
+// This is a simplified version commonly used in GRACE studies
+
+// For downscaled GWS
+var gws_downscaled = grace10km.map(function(img){
+  var date = img.get('date');
+  
+  // Get corresponding SM and SWE
+  var sm = soilMoisture.filter(ee.Filter.eq('date', date)).first();
+  var swe_img = swe.filter(ee.Filter.eq('date', date)).first();
+  
+  // GWS = TWS - SM - SWE
+  var gws = img
+    .subtract(sm)
+    .subtract(swe_img)
+    .rename('GWS_downscaled')
+    .clip(studyArea);
+  
+  return gws
+    .copyProperties(img, ['system:time_start', 'date']);
+});
+
+print('GWS Downscaled calculated:', gws_downscaled.size());
+
+// For original GRACE GWS
+var gws_original = grace.map(function(img){
+  var date = img.get('date');
+  
+  // Get corresponding SM and SWE
+  var sm = soilMoisture.filter(ee.Filter.eq('date', date)).first();
+  var swe_img = swe.filter(ee.Filter.eq('date', date)).first();
+  
+  // GWS = TWS - SM - SWE
+  var gws = img
+    .subtract(sm)
+    .subtract(swe_img)
+    .rename('GWS_original')
+    .clip(studyArea);
+  
+  return gws
+    .copyProperties(img, ['system:time_start', 'date']);
+});
+
+print('GWS Original calculated:', gws_original.size());
+
+// ===================================================================
+// 7. VISUALIZATION ON MAP
+// ===================================================================
+
+//print('\n--- Step 7: Map Visualization ---');
+
+var visParams = {
+  min: -200,
+  max: 200,
+  palette: ['darkred', 'red', 'orange', 'yellow', 'white', 
+            'lightblue', 'blue', 'darkblue']
+};
+
+// Display first image from each collection
+Map.addLayer(grace.first().clip(studyArea), visParams, 
+  'TWS Original (55km) - First Month', false);
+Map.addLayer(grace10km.first().clip(studyArea), visParams, 
+  'TWS Downscaled (10km) - First Month', false);
+Map.addLayer(gws_original.first(), visParams, 
+  'GWS Original (55km) - First Month', false);
+Map.addLayer(gws_downscaled.first(), visParams, 
+  'GWS Downscaled (10km) - First Month', false);
+
+// ===================================================================
+// 9. EXPORT IMAGES FOR STUDY AREA
+// ===================================================================
+
+print('\n--- Step 9: Exporting Images for Study Area ---');
+
+// Export TWS - Original GRACE (55km)
+Export.image.toDrive({
+  image: grace.toBands().clip(studyArea),
+  description: 'TWS_Original_55km_StudyArea',
+  region: studyArea,
+  scale: 55000,
+  crs: 'EPSG:4326',
+  folder: 'gee',
+  maxPixels: 1e13
+});
+
+// Export TWS - Downscaled (10km)
+Export.image.toDrive({
+  image: grace10km.toBands().clip(studyArea),
+  description: 'TWS_Downscaled_10km_StudyArea',
+  region: studyArea,
+  scale: 10000,
+  crs: 'EPSG:4326',
+  folder: 'gee',
+  maxPixels: 1e13
+});
+
+// Export GWS - Original (55km)
+Export.image.toDrive({
+  image: gws_original.toBands().clip(studyArea),
+  description: 'GWS_Original_55km_StudyArea',
+  region: studyArea,
+  scale: 55000,
+  crs: 'EPSG:4326',
+  folder: 'gee',
+  maxPixels: 1e13
+});
+
+// Export GWS - Downscaled (10km)
+Export.image.toDrive({
+  image: gws_downscaled.toBands().clip(studyArea),
+  description: 'GWS_Downscaled_10km_StudyArea',
+  region: studyArea,
+  scale: 10000,
+  crs: 'EPSG:4326',
+  folder: 'gee',
+  maxPixels: 1e13
+});
+
+// ===================================================================
+// 10. SUMMARY STATISTICS
+// ===================================================================
+
+print('\n--- Step 10: Summary Statistics ---');
+
+// Calculate mean TWS and GWS over study area
+var meanTWS_original = grace.mean().reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: studyArea,
+  scale: 55000,
+  maxPixels: 1e13
+});
+
+var meanTWS_downscaled = grace10km.mean().reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: studyArea,
+  scale: 10000,
+  maxPixels: 1e13
+});
+
+var meanGWS_original = gws_original.mean().reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: studyArea,
+  scale: 55000,
+  maxPixels: 1e13
+});
+
+var meanGWS_downscaled = gws_downscaled.mean().reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: studyArea,
+  scale: 10000,
+  maxPixels: 1e13
+});
+
+print('Mean TWS Original (cm):', meanTWS_original);
+print('Mean TWS Downscaled (cm):', meanTWS_downscaled);
+print('Mean GWS Original (cm):', meanGWS_original);
+print('Mean GWS Downscaled (cm):', meanGWS_downscaled);
+
+print('\n=== ANALYSIS COMPLETE ===');
+print('✓ Export tasks ready in Tasks tab');
+print('\n📊 Results Summary:');
+print('- TWS = Total Water Storage from GRACE');
+print('- GWS = TWS - Soil Moisture - Snow Water Equivalent');
+print('- Original Resolution: 55km (GRACE)');
+print('- Downscaled Resolution: 10km (Random Forest)');
+print('\nNext steps:');
+print('1. Run the export tasks from the Tasks tab');
+print('2. Download results from Google Drive folder: GRACE_TimeSeries');
+
+
+
+
+//https://claude.ai/chat/41cc1e61-af97-4c01-a264-d7c1be420228
+// ===================================================================
+// 11. REGION-WIDE (WHOLE STUDY AREA) TWS & GWS TIME SERIES -> CSV
+// ===================================================================
+// Instead of one row per station, this section collapses each monthly
+// image into a single spatial-mean value over the ENTIRE studyArea, for
+// both TWS and GWS (original 55km and downscaled 10km). The four series
+// are then joined by date into one wide table (one row per month) that
+// is ready to export/read as CSV: date, TWS_original, TWS_downscaled,
+// GWS_original, GWS_downscaled.
+
+print('\n--- Step 11: Region-wide TWS & GWS Time Series (whole study area) ---');
+
+// Generic helper: for every image in a collection, reduce the ENTIRE
+// studyArea to a single mean value and return one Feature per date.
+function extractRegionMean(imageCollection, valueBand, outputName, scaleVal) {
+  return ee.FeatureCollection(imageCollection.map(function(img) {
+    var meanDict = img.reduceRegion({
+      reducer: ee.Reducer.mean(),
+      geometry: studyArea,
+      scale: scaleVal,
+      maxPixels: 1e13
+    });
+    return ee.Feature(null, {
+      date: img.get('date'),
+      'system:time_start': img.get('system:time_start')
+    }).set(outputName, meanDict.get(valueBand));
+  }));
+}
+
+// Region-wide mean series for TWS (original + downscaled) and GWS (original + downscaled)
+var tws_original_region_ts    = extractRegionMean(grace,          'lwe_thickness',    'TWS_original',    55000);
+var tws_downscaled_region_ts  = extractRegionMean(grace10km,      'TWS_downscaled',   'TWS_downscaled',  10000);
+var gws_original_region_ts    = extractRegionMean(gws_original,   'GWS_original',     'GWS_original',    55000);
+var gws_downscaled_region_ts  = extractRegionMean(gws_downscaled, 'GWS_downscaled',   'GWS_downscaled',  10000);
+
+print('Region-wide TWS Original rows (months):', tws_original_region_ts.size());
+print('Region-wide TWS Downscaled rows (months):', tws_downscaled_region_ts.size());
+print('Region-wide GWS Original rows (months):', gws_original_region_ts.size());
+print('Region-wide GWS Downscaled rows (months):', gws_downscaled_region_ts.size());
+
+// Helper to join two FeatureCollections on the 'date' property and copy
+// one property from the secondary collection onto the primary features.
+function joinByDate(primary, secondary, propName) {
+  var dateFilter = ee.Filter.equals({leftField: 'date', rightField: 'date'});
+  var joined = ee.Join.saveFirst({matchKey: 'match'}).apply(primary, secondary, dateFilter);
+  return joined.map(function(feat) {
+    var match = ee.Feature(feat.get('match'));
+    return feat.set(propName, match.get(propName)).set('match', null);
+  });
+}
+
+// Build one wide table: date | TWS_original | TWS_downscaled | GWS_original | GWS_downscaled
+var regionWideTable = tws_original_region_ts;
+regionWideTable = joinByDate(regionWideTable, tws_downscaled_region_ts, 'TWS_downscaled');
+regionWideTable = joinByDate(regionWideTable, gws_original_region_ts,   'GWS_original');
+regionWideTable = joinByDate(regionWideTable, gws_downscaled_region_ts, 'GWS_downscaled');
+
+// Sort chronologically
+regionWideTable = ee.FeatureCollection(regionWideTable).sort('system:time_start');
+
+// Preview the table (first 12 months) in the Console
+print('Region-wide TWS & GWS table (preview, first 12 months):',
+  regionWideTable.limit(12));
+
+// Optional: quick line-chart preview of all four region-wide series together
+var chartRegionWide = ui.Chart.feature.byFeature({
+  features: regionWideTable,
+  xProperty: 'system:time_start',
+  yProperties: ['TWS_original', 'TWS_downscaled', 'GWS_original', 'GWS_downscaled']
+}).setChartType('LineChart')
+  .setOptions({
+    title: 'Region-wide (Study Area Mean) TWS & GWS Time Series',
+    vAxis: {title: 'Anomaly (cm)'},
+    hAxis: {title: 'Date', format: 'MMM yyyy'},
+    lineWidth: 2,
+    pointSize: 3,
+    series: {
+      0: {color: 'blue',     label: 'TWS Original (55km)'},
+      1: {color: 'red',      label: 'TWS Downscaled (10km)'},
+      2: {color: 'darkblue', label: 'GWS Original (55km)'},
+      3: {color: 'darkred',  label: 'GWS Downscaled (10km)'}
+    }
+  });
+//print(chartRegionWide);
+
+// Export the CSV-formatted, region-wide table (one row per month, whole studyArea)
+Export.table.toDrive({
+  collection: regionWideTable,
+  description: 'TWS_GWS_RegionWide_StudyArea_TimeSeries',
+  folder: 'gee',
+  fileFormat: 'CSV',
+  selectors: ['date', 'TWS_original', 'TWS_downscaled', 'GWS_original', 'GWS_downscaled']
+});
+
+print('\n✓ Region-wide (whole study area) TWS & GWS CSV table built.');
+print('✓ Run the "TWS_GWS_RegionWide_StudyArea_TimeSeries" task in the Tasks tab to download the CSV.');
