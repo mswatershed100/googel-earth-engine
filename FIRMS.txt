@@ -1,0 +1,66 @@
+var table = ee.FeatureCollection('users/mswatershed/shiraz');
+Map.addLayer(table);
+
+Map.centerObject(table);
+
+var dataset = ee.ImageCollection('FIRMS').filter(
+    ee.Filter.date('2000-01-01','2010-12-31'));
+    
+var fires = dataset.select('confidence');
+
+var firesVis = {
+  min: 0,
+  max: 100.0,
+  palette: ['blue', 'red', 'yellow','green','cyan'],
+};
+
+var rr = fires.mean().clip(table);
+Map.addLayer(rr,firesVis,'confidence');
+
+
+Export.image.toDrive({
+  image:rr,
+  description:'mzpk',
+  scale: 500,
+  region:table,
+});
+
+
+ var chart = Chart.image.doySeriesByYear (
+  {
+  imageCollection:fires,
+  bandName: 'confidence',  
+  region:table,
+  regionReducer:ee.Reducer.mean(),
+  scale:500,
+
+  }
+  );
+//print(chart);
+
+
+var dataset1 = ee.ImageCollection('FIRMS').filter(
+    ee.Filter.date('2000-01-01','2010-12-31'));
+    
+    
+var fires2 = dataset1.select('T21');
+var firesVis = {
+  min: 0,
+  max: 100.0,
+  palette: ['blue', 'red', 'yellow','green','cyan'],
+};
+
+
+var ff = fires2.mean().clip(table);
+
+Map.addLayer(rr,firesVis,'T21');
+
+Export.image.toDrive({
+  image:ff,
+  description:'Fires',
+  scale: 500,
+  region:table,
+});
+
+
+
